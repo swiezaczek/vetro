@@ -11,8 +11,10 @@ const {Dock} = require('../service/dock.js');
     assert.deepEqual(vk.withTokens(['560'], {volume: true}), ['560', '66', '67', '68']);
     assert.deepEqual(vk.withTokens(['68'], {volume: true}), ['68', '66', '67']);
     assert.deepEqual(vk.withTokens(['560'], {}), ['560']);
+    assert.deepEqual(vk.withTokens(['560'], {picture: true}), ['560', '482', '140', '396', '127:hold', '590:hold']);
+    assert.deepEqual(vk.withTokens(['396:hold', '127'], {pad: true, picture: true}), ['127', '140', '482', '396', '590:hold'], 'plain tokens override :hold for 140/396; 127 already plain keeps plain');
 
-    const V = {volume: true}, P = {pad: true};
+    const V = {volume: true}, P = {pad: true}, PIC = {picture: true};
     const down = {code: 68, action: 'down', decision: 'blocked'};
     assert.equal(vk.wants(down, V), true);
     assert.equal(vk.wants({code: 67, action: 'repeat', decision: 'blocked'}, V), true);
@@ -21,6 +23,10 @@ const {Dock} = require('../service/dock.js');
     assert.equal(vk.wants({code: 68, action: 'down', decision: 'native'}, V), false, 'not held back');
     assert.equal(vk.wants({code: 66, action: 'down', decision: 'blocked'}, V), true, 'mute is soft, handled by the dock');
     assert.equal(vk.wants({code: 140, action: 'down', decision: 'blocked'}, V), false);
+    assert.equal(vk.wants({code: 127, action: 'down', decision: 'hold-wait'}, PIC), false, 'hold-wait is ignored');
+    assert.equal(vk.wants({code: 127, action: 'hold', decision: 'blocked'}, PIC), true, 'hold event triggers picture cycle');
+    assert.equal(vk.wants({code: 127, action: 'up', decision: 'blocked'}, PIC), true);
+    assert.equal(vk.wants({code: 127, action: 'up', decision: 'native'}, PIC), false);
 
     const written = [];
     const reinjected = [];
@@ -120,5 +126,17 @@ const {Dock} = require('../service/dock.js');
     await rm.event({code: 66, action: 'up', decision: 'blocked'});
     await new Promise(r => setTimeout(r, 500));
     assert.deepEqual(m, ['volmute\n'], 'mute is one change per press');
+
+    // pictureEnergy: true sends pichold on hold (482 / 127:hold) and picnext on short 140 tap inside window
+    const pe = [];
+    const rpe = vk.repeater({write: (p, t) => pe.push(t), reinject: () => {}});
+    const peFlags = {picture: true, pictureEnergy: true, pad: true};
+    await rpe.event({code: 482, action: 'down', decision: 'blocked'}, peFlags);
+    await rpe.event({code: 140, action: 'down', decision: 'blocked'}, peFlags);
+    await rpe.event({code: 140, action: 'up', decision: 'blocked'}, peFlags);
+    await rpe.event({code: 482, action: 'down', decision: 'blocked'}, peFlags);
+    await rpe.event({code: 127, action: 'hold', decision: 'blocked'}, peFlags);
+    assert.deepEqual(pe, ['pichold\n', 'picnext\n', 'pichold\n', 'pichold\n'], 'pictureEnergy routes hold->pichold and window tap->picnext');
+    rpe.stop();
     console.log('volume-keys ok');
 })().catch(e => { console.error(e); process.exit(1); });
