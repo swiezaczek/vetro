@@ -321,6 +321,18 @@ namespace Launcher.Ui
             SetHint(_hintBelow, below, true);
         }
 
+        /// <summary>Updates the default word of the hint below the bar (Control center cards changed live without rebuilding the dock).</summary>
+        public void SetDefaultBelowHint(string word)
+        {
+            if (_hintBelow == null || _hintBelow.Lead == null || string.IsNullOrEmpty(word)) return;
+            _hintBelow.Lead.Word = word;
+            Efl.evas_object_text_text_set(_hintBelow.Lead.Obj, word);
+            _hintBelow.Lead.W = Efl.evas_object_text_horiz_advance_get(_hintBelow.Lead.Obj);
+            _hintBelow.Measure(_layout);
+            _hintBelow.Y = int.MinValue;
+            _hintBelow.Alpha = -1;
+        }
+
         private void SetHint(NavHint h, string word, bool chevron)
         {
             if (h == null || h.Lead == null) return;

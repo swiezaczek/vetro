@@ -47,8 +47,8 @@ const get = (f, url) => { const r = res(); f.host.handle({ method: 'GET', url, h
 const post = (f, url) => { const r = res(); f.host.handle({ method: 'POST', url, headers: {} }, r, url.split('?')[0], json); return r; };
 
 (async function () {
-    // names: a saved list keeps "shard:<id>" for any well-formed id; at most three, once each; nothing else
-    assert.deepEqual(cleanCards(['tasks', 'shard:home-assistant', 'shard:home-assistant', 'shard:Bad', 'shard:', 'shard:a', 'x', 'audio', 'picture']), ['tasks', 'shard:home-assistant', 'audio']);
+    // names: a saved list keeps "shard:<id>" for any well-formed id; at most four, once each; nothing else
+    assert.deepEqual(cleanCards(['tasks', 'shard:home-assistant', 'shard:home-assistant', 'shard:Bad', 'shard:', 'shard:a', 'x', 'audio', 'picture', 'sleep']), ['tasks', 'shard:home-assistant', 'audio', 'picture']);
     // the label on the command line: bytes outside [A-Za-z0-9.-] as =HH, so no quote, space, comma, colon or % ever reaches a shell or systemd
     assert.equal(hexLabel('Home Assistant'), 'Home=20Assistant');
     assert.equal(hexLabel('a_b=c:d,e%f"g\'h$i`j'), 'a=5Fb=3Dc=3Ad=2Ce=25f=22g=27h=24i=60j');
@@ -64,7 +64,7 @@ const post = (f, url) => { const r = res(); f.host.handle({ method: 'POST', url,
     assert.deepEqual(f.dock.cardShards(), { 'shard:home-assistant': 'Home Assistant' });
     await assert.rejects(f.dock.setCards(['shard:nothing']), /Unknown card/, 'a Shard that is not there');
     await assert.rejects(f.dock.setCards(['shard:BAD']), /Unknown card/);
-    await assert.rejects(f.dock.setCards(['tasks', 'audio', 'picture', 'shard:home-assistant']), /At most 3/);
+    await assert.rejects(f.dock.setCards(['tasks', 'audio', 'picture', 'sleep', 'shard:home-assistant']), /At most 4/);
     await f.dock.setCards(['tasks', 'shard:home-assistant']);
     assert.deepEqual(f.dock.readState().cards, ['tasks', 'shard:home-assistant']);
     assert.equal(f.dock.cardsArg(f.dock.readState()), 'tasks,shard:home-assistant:Home=20Assistant');
@@ -97,8 +97,8 @@ const post = (f, url) => { const r = res(); f.host.handle({ method: 'POST', url,
     await f.dock.setCards(f.dock.readState().lastCards);      // while it is off, the saved name is still accepted
     assert.deepEqual(f.dock.readState().cards, ['audio', 'shard:home-assistant']);
     // paused cards never take a place that the cards just chosen need
-    await f.dock.setCards(['tasks', 'audio', 'picture']);
-    assert.deepEqual(f.dock.readState().cards, ['tasks', 'audio', 'picture']);
+    await f.dock.setCards(['tasks', 'audio', 'picture', 'sleep']);
+    assert.deepEqual(f.dock.readState().cards, ['tasks', 'audio', 'picture', 'sleep']);
     // gone altogether
     await f.dock.setCards(['tasks']); f.host.setEnabled('home-assistant', true); await f.dock.setCards(['tasks', 'shard:home-assistant']);
     f.host.stop(); f.host.entries = Object.create(null); f.host.order = [];
@@ -155,6 +155,100 @@ const post = (f, url) => { const r = res(); f.host.handle({ method: 'POST', url,
     r = post(h, '/plugins/launcher/api/card?plugin=home-assistant'); await sleep(20);
     assert.equal(r.code, 404, 'a route answers only the method it is for');
     h.host.stop();
+
+    // Live FIFO cards update, ctx.setCardVisible (hide-when-idle), zero flash writes, and PID-change resync
+    const lf = fixture();
+    let livePid = 4242;
+    const fifoWrites = [];
+    const baseExec = lf.dock.execute;
+    lf.dock.execute = async function (cmd) {
+        if (cmd.includes('tvlauncher.fifo.ready') && cmd.includes("echo 'cards")) {
+            fifoWrites.push(cmd);
+            return { exit_code: 0, stdout: 'live ' + livePid + '\n' };
+        }
+        const r0 = await baseExec(cmd);
+        if (r0 && typeof r0.stdout === 'string' && r0.stdout.includes('dock=4242')) {
+            return Object.assign({}, r0, { stdout: r0.stdout.replace('dock=4242', 'dock=' + livePid) });
+        }
+        return r0;
+    };
+    let bridgeCtx = null, visEvents = 0;
+    lf.host.onCardVisibilityChange(() => { visEvents++; });
+    lf.host.register({
+        id: 'audio-bridge', apiVersion: 1, defaultEnabled: true, controlCenter: { label: 'Audio Bridge' },
+        create(ctx) {
+            bridgeCtx = ctx;
+            // Calling setCardVisible inside start() updates state without firing visibility listener during start
+            return {
+                start() { ctx.setCardVisible(false); },
+                stop() {},
+                card() { return { rows: [{ id: 'a', label: 'Gain', value: '0 dB' }], note: '' }; },
+                cardSelect() { return { ok: true }; }
+            };
+        }
+    });
+    lf.host.start();
+    assert.equal(visEvents, 0, 'setCardVisible during start() does not fire visibility listener');
+    assert.equal(lf.host.cardVisible('audio-bridge'), false, 'initial visibility from start() is preserved');
+    assert.deepEqual(lf.host.cards(), [{ plugin: 'audio-bridge', label: 'Audio Bridge' }], 'cards() shape stays unchanged');
+    assert.deepEqual(lf.host.hiddenCards(), { 'audio-bridge': true });
+    await lf.dock.enable();
+    const startsAfterEnable = lf.tv.starts;
+    // User enables 4 cards (3 built-ins + audio-bridge) -> delivered live via FIFO with zero dock restart
+    await lf.dock.setCards(['tasks', 'audio', 'picture', 'shard:audio-bridge']);
+    assert.equal(lf.tv.starts, startsAfterEnable, 'setCards uses live FIFO without restarting dock');
+    assert.equal(fifoWrites.length, 1, 'one FIFO cards write');
+    assert.ok(fifoWrites[0].includes("'cards tasks,audio,picture'"), 'hidden shard filtered out of FIFO cardsArg');
+    let liveSt = await lf.dock.status();
+    assert.deepEqual(liveSt.cards, ['tasks', 'audio', 'picture', 'shard:audio-bridge'], 'Dashboard still sees hidden shard as enabled');
+    assert.deepEqual(liveSt.cardHidden, { 'shard:audio-bridge': true }, 'statusNow exposes cardHidden');
+    assert.equal(liveSt.maxCards, 4, 'maxCards is 4');
+    assert.equal(liveSt.visibleCards, 3, 'visibleCards is 3');
+    // Shard becomes visible -> 100 ms debounced live FIFO update with zero flash writes to stateFile
+    const stateBefore = fs.readFileSync(lf.dock.stateFile, 'utf8');
+    bridgeCtx.setCardVisible(true);
+    bridgeCtx.setCardVisible(true); // unchanged -> no-op
+    assert.equal(visEvents, 1, 'visibility listener fired once on change');
+    await sleep(180);
+    assert.equal(fifoWrites.length, 2, 'debounced live FIFO write sent');
+    assert.ok(fifoWrites[1].includes("'cards tasks,audio,picture,shard:audio-bridge:Audio=20Bridge'"), 'visible shard included with uppercase label');
+    assert.equal(lf.tv.starts, startsAfterEnable, 'still zero dock restarts');
+    assert.equal(fs.readFileSync(lf.dock.stateFile, 'utf8'), stateBefore, 'zero flash writes to stateFile on show');
+    // Shard hides again -> live FIFO removes it with zero flash writes
+    bridgeCtx.setCardVisible(false);
+    await sleep(180);
+    assert.equal(fifoWrites.length, 3);
+    assert.ok(fifoWrites[2].includes("'cards tasks,audio,picture'"), 'hidden shard removed over FIFO');
+    assert.equal(fs.readFileSync(lf.dock.stateFile, 'utf8'), stateBefore, 'zero flash writes on hide');
+    // Dock crashes and systemd restarts it under a new PID -> supervise() detects liveShownPid mismatch and resyncs via FIFO
+    livePid = 9001;
+    await lf.dock.supervise(true);
+    assert.equal(fifoWrites.length, 4, 'supervise resynced cards over FIFO after dock PID changed');
+    assert.equal(lf.dock.liveShownPid, 9001, 'liveShownPid updated to new dock PID');
+    assert.equal(lf.tv.starts, startsAfterEnable, 'supervise resynced without restarting dock');
+    // Transient dock.busy during onCardVisibilityChange reschedules instead of dropping the live sync
+    lf.dock.busy = true;
+    bridgeCtx.setCardVisible(true);
+    await sleep(160);
+    assert.equal(fifoWrites.length, 4, 'deferred while dock.busy is true');
+    lf.dock.busy = false;
+    await sleep(320);
+    assert.equal(fifoWrites.length, 5, 'rescheduled visibility sync fired once dock.busy cleared');
+    assert.ok(fifoWrites[4].includes("'cards tasks,audio,picture,shard:audio-bridge:Audio=20Bridge'"), 'deferred visibility sync pushed visible shard');
+    // Custom launcher mode: setCards persists without writing to Vetro launcher FIFO
+    lf.dock.patchState({ customApp: 'org.example.custom' });
+    await lf.dock.setCards(['tasks', 'audio']);
+    assert.equal(fifoWrites.length, 5, 'setCards skips FIFO write in customApp mode');
+    assert.deepEqual(lf.dock.readState().cards, ['tasks', 'audio'], 'customApp setCards still persisted');
+    lf.dock.patchState({ customApp: null });
+    // Stopping the Shard resets cardVisible to true
+    lf.host.setEnabled('audio-bridge', false);
+    assert.equal(lf.host.cardVisible('audio-bridge'), true, '_halt resets cardVisible to true');
+    lf.host.stop();
+
+    // Regression check: ChoiceCard clears header subtitle when rows.Count == 0 so note is not rendered twice
+    const choiceCardSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'dock', 'src', 'Ui', 'ChoiceCard.cs'), 'utf8');
+    assert.match(choiceCardSrc, /SetSub\(_state\.Rows\.Count == 0 \? "" : note\)/, 'ChoiceCard avoids double-note render on empty rows');
 
     clearInterval(keepAlive);
     console.log('dock-card: ok');

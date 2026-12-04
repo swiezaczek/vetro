@@ -150,6 +150,7 @@ function PluginHost(opts) {
     this.entries = Object.create(null);
     this.order = [];
     this.listeners = [];                       // see onInterceptChange
+    this.cardVisibilityListeners = [];         // see onCardVisibilityChange
     this.cardJobs = Object.create(null);       // plugin id -> reads and actions of its Control center card that are under way
     this.launching = Object.create(null);      // canonical appId -> in-flight launch Promise
     this.stopping = Object.create(null);       // plugin id -> in-flight async stop Promise
@@ -368,7 +369,7 @@ PluginHost.prototype.register = function (def) {
     checkControlCenter(def.controlCenter, def.id + ': ');
     // A bundled plugin ships in the Vetro package: on unless its definition says otherwise.
     this.entries[def.id] = {
-        def: def, instance: null, state: 'stopped', errors: 0, lastError: null,
+        def: def, instance: null, state: 'stopped', errors: 0, lastError: null, cardVisible: true,
         defaultEnabled: def.bundled === true ? def.defaultEnabled !== false : def.defaultEnabled === true
     };
     this.order.push(def.id);
@@ -397,6 +398,13 @@ PluginHost.prototype._context = function (entry) {
         execute: function (cmd, timeout) {
             if (!allowed) return Promise.reject(new Error(id + ' has no exec permission'));
             return host.execute(cmd, timeout);
+        },
+        setCardVisible: function (visible) {
+            if (!entry.def.controlCenter) return;
+            var next = !!visible;
+            if (entry.cardVisible === next) return;
+            entry.cardVisible = next;
+            if (entry.instance && entry.state === 'running') host._cardVisibilityChanged(entry);
         }
     };
     // Services of the shell are lent to the plugins that ship with Vetro, not to third parties (docs/PLUGIN-ARCHITECTURE.md).
@@ -448,6 +456,7 @@ PluginHost.prototype._sessionOk = function (id, token) {
 PluginHost.prototype._halt = function (entry) {
     var id = entry.def.id;
     entry.startSeq = (entry.startSeq || 0) + 1;
+    entry.cardVisible = true;
     delete this.sessions[id];
     var inst = entry.instance;
     entry.instance = null;
@@ -491,6 +500,7 @@ PluginHost.prototype.handleCrash = function (error) {
 
 PluginHost.prototype._startEntryNow = function (entry) {
     if (entry.instance) return;
+    entry.cardVisible = true;
     try {
         entry.instance = entry.def.create(this._context(entry));
         if (entry.instance.start) entry.instance.start();
@@ -653,6 +663,22 @@ PluginHost.prototype.cards = function () {
     return out;
 };
 
+PluginHost.prototype.cardVisible = function (id) {
+    var entry = this.entries[id];
+    if (!entry || !entry.def.controlCenter) return true;
+    return entry.cardVisible !== false;
+};
+
+PluginHost.prototype.hiddenCards = function () {
+    var out = {};
+    for (var i = 0; i < this.order.length; i++) {
+        var entry = this.entries[this.order[i]];
+        if (!entry || !entry.instance || entry.state !== 'running' || !entry.def.controlCenter) continue;
+        if (entry.cardVisible === false) out[entry.def.id] = true;
+    }
+    return out;
+};
+
 PluginHost.prototype._cardEntry = function (id) {
     var entry = typeof id === 'string' && ID_RE.test(id) ? this.entries[id] : null;
     if (!entry || !entry.def.controlCenter) return { reason: 'No such card' };
@@ -742,6 +768,17 @@ PluginHost.prototype.onInterceptChange = function (fn) {
 PluginHost.prototype._interceptsChanged = function (entry) {
     if ((!entry.def.intercepts && !entry.def.controlCenter) || !this.listeners.length) return;
     for (var i = 0; i < this.listeners.length; i++) { try { this.listeners[i](); } catch (e) { /* the listener's problem */ } }
+};
+
+PluginHost.prototype.onCardVisibilityChange = function (fn) {
+    if (typeof fn === 'function') this.cardVisibilityListeners.push(fn);
+};
+
+PluginHost.prototype._cardVisibilityChanged = function (entry) {
+    if (!entry.def.controlCenter || !this.cardVisibilityListeners.length) return;
+    for (var i = 0; i < this.cardVisibilityListeners.length; i++) {
+        try { this.cardVisibilityListeners[i](entry.def.id, entry.cardVisible !== false); } catch (e) { /* the listener's problem */ }
+    }
 };
 
 PluginHost.prototype.start = function () {

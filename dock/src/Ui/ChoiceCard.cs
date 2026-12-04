@@ -64,10 +64,21 @@ namespace Launcher.Ui
                 _rows[i].TextH = Efl.evas_object_text_vert_advance_get(_rows[i].Text);
                 _rows[i].Key = -1;
             }
-            SetSub(_state.Note ?? "");
-            if (_state.Rows.Count == 0) SetEmpty(_state.Note.Length > 0 ? _state.Note : _reading);
+            string note = _state.Note ?? "";
+            SetSub(_state.Rows.Count == 0 ? "" : note);
+            if (_state.Rows.Count == 0) SetEmpty(note.Length > 0 ? note : _reading);
             Changed();
             Retint();
+        }
+
+        protected override void DestroyRows()
+        {
+            foreach (Row r in _rows)
+            {
+                if (r.Text != IntPtr.Zero) Efl.evas_object_del(r.Text);
+                if (r.Check != IntPtr.Zero) Efl.evas_object_del(r.Check);
+            }
+            _rows.Clear();
         }
 
         /// <summary>A row left saying "Switching…" (the Control center was closed before the answer) gets its own words back.</summary>

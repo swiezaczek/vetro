@@ -30,7 +30,7 @@ namespace Launcher
         private static readonly Efl.FdCb FifoCb = OnFifo;
         private static readonly Efl.FdCb InputCb = OnInput;
 
-        private static string _dir, _logPath, _pidPath, _fifoPath;
+        private static string _dir, _logPath, _pidPath, _fifoPath, _fifoReadyPath;
         private static IntPtr _win, _anim, _idle, _fifoHandler;
         private static int _fifoFd = -1;
         private static double _lastFrame;
@@ -50,13 +50,22 @@ namespace Launcher
         private static IntPtr _clockTimer;
         private static readonly Efl.TaskCb ClockCb = OnClock;
 
-        // The Control center (Down from the apps row): up to three cards side by side (the Task manager, the Audio output), its own page,
+        // The Control center (Down from the apps row): up to four cards (3 visible at once, scrollable) side by side, its own page,
         // drawn in a taller window while it is open. _tasksOn: the Control center is the page on screen. Every card has its own controller
         // (selection, scroll); they open, fade and close together. _cardFocus is the card Left and Right have moved to.
         private static DockLayout _appsLayout;
         private static TaskLayout _taskLayout;
         private static CardSpec[] _cards = new CardSpec[0];
         private static int _cardFocus;
+        private const double CardScrollSeconds = 0.18;
+        private static float _cardScroll, _cardScrollFrom;
+        private static int _cardScrollTarget;
+        private static double _cardScrollT;
+        private static IntPtr _carouselLeftCue, _carouselRightCue;
+        private static int _carouselLeftW, _carouselLeftH, _carouselRightW, _carouselRightH;
+        private static int _carouselCueKey = -1, _carouselCueSlide = int.MinValue;
+        private static bool _cardsPending;
+        private static string _cardsPendingArgs;
         // The controller of the card at each position; the Task manager's and the Audio output's are also kept by name (their own code uses them).
         private static TaskController[] _cardCtl = new TaskController[0];
         private static TaskController _tasksCtl, _audioCtl;
@@ -83,7 +92,7 @@ namespace Launcher
         private const int RawOkCode = 28;   // KEY_ENTER, the code NavigationInput maps to Return
         private const int RawBackCode = 1;  // KEY_ESC, the code NavigationInput maps to XF86Back
         private static readonly CommandBuffer Commands = new CommandBuffer();
-        private static readonly byte[] ReadBuf = new byte[128];
+        private static readonly byte[] ReadBuf = new byte[512];
 
         // Remote-control input (read-only evdev, never grabbed): the Home key toggles the dock.
         private const double HomeDebounceSeconds = 0.35;
@@ -285,6 +294,7 @@ namespace Launcher
                 {
                     File.Delete(_pidPath);
                     Libc.unlink(_fifoPath);
+                    if (_fifoReadyPath != null) Libc.unlink(_fifoReadyPath);
                     if (_claimPath != null) Libc.unlink(_claimPath);
                 }
                 if (_dockMapped) OverlayFlag.Mark(OverlayFlag.DockPath, false, null);
@@ -308,6 +318,16 @@ namespace Launcher
             _fifoFd = Libc.open(_fifoPath, Libc.O_RDWR | Libc.O_NONBLOCK);
             if (_fifoFd < 0) { Log("open fifo failed: " + Marshal.GetLastWin32Error()); return; }
             _fifoHandler = Efl.ecore_main_fd_handler_add(_fifoFd, Efl.EcoreFdRead, FifoCb, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            if (_fifoHandler != IntPtr.Zero && _fifoReadyPath != null)
+            {
+                try
+                {
+                    File.WriteAllText(_fifoReadyPath, Libc.getpid().ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    Libc.chmod(_fifoReadyPath, 420u);   // 0644
+                    Libc.setxattr(_fifoReadyPath, "security.SMACK64", SmackStar, (UIntPtr)SmackStar.Length, 0);
+                }
+                catch (Exception ex) { Log("fifo ready: " + ex.Message); }
+            }
         }
 
         /// <summary>
@@ -495,13 +515,92 @@ namespace Launcher
         private static void OpenCards(float pop) { foreach (TaskController c in _cardCtl) c.Open(pop); }
         private static bool HideCards() { bool any = false; foreach (TaskController c in _cardCtl) any |= c.Hide(); return any; }
         private static void DropCards() { foreach (TaskController c in _cardCtl) c.Drop(); }
-        private static bool TickCards(double dt) { bool more = false; foreach (TaskController c in _cardCtl) more |= c.Tick(dt); return more; }
+        private static bool TickCards(double dt)
+        {
+            bool more = false;
+            foreach (TaskController c in _cardCtl) more |= c.Tick(dt);
+            if (_cardScroll != _cardScrollTarget)
+            {
+                if (Controller.Instant)
+                {
+                    _cardScroll = _cardScrollTarget;
+                    _cardScrollFrom = _cardScrollTarget;
+                    _cardScrollT = 0;
+                }
+                else
+                {
+                    double step = dt < 0 ? 0 : (dt > 0.1 ? 0.1 : dt);
+                    _cardScrollT += step;
+                    float u = (float)(_cardScrollT / CardScrollSeconds);
+                    if (u >= 1f) { _cardScroll = _cardScrollTarget; _cardScrollFrom = _cardScrollTarget; _cardScrollT = 0; }
+                    else { _cardScroll = _cardScrollFrom + (_cardScrollTarget - _cardScrollFrom) * Controller.Ease(u); more = true; }
+                }
+            }
+            return more;
+        }
 
         private static void ShowCards(bool on)
         {
-            if (HasCard(CardKind.Tasks)) _taskPanel.SetVisible(on);
-            if (HasCard(CardKind.Audio)) _audioCard.SetVisible(on);
-            foreach (ChoiceCard c in _choiceCards) if (c != null) c.SetVisible(on);
+            if (HasCard(CardKind.Tasks) && _taskPanel != null) _taskPanel.SetVisible(on && _taskPanel.IsInViewport());
+            if (HasCard(CardKind.Audio) && _audioCard != null) _audioCard.SetVisible(on && _audioCard.IsInViewport());
+            foreach (ChoiceCard c in _choiceCards) if (c != null) c.SetVisible(on && c.IsInViewport());
+            if (!on)
+            {
+                if (_carouselLeftCue != IntPtr.Zero) Efl.evas_object_hide(_carouselLeftCue);
+                if (_carouselRightCue != IntPtr.Zero) Efl.evas_object_hide(_carouselRightCue);
+                _carouselCueKey = -1;
+            }
+        }
+
+        private static IntPtr MakeCarouselCue(IntPtr evas, string glyph, out int w, out int h)
+        {
+            IntPtr t = Efl.evas_object_text_add(evas);
+            Efl.evas_object_text_font_set(t, "SamsungOneUI 500", 28);
+            Efl.evas_object_text_style_set(t, Efl.EvasTextStyleSoftShadow);
+            Efl.evas_object_text_text_set(t, glyph);
+            w = Efl.evas_object_text_horiz_advance_get(t);
+            h = Efl.evas_object_text_vert_advance_get(t);
+            Efl.evas_object_color_set(t, 0, 0, 0, 0);
+            Efl.evas_object_hide(t);
+            return t;
+        }
+
+        private static void ApplyCarouselCues(bool showVisible)
+        {
+            if (_carouselLeftCue == IntPtr.Zero || _carouselRightCue == IntPtr.Zero || _taskLayout == null || LeadCtl == null) return;
+            int maxScroll = Math.Max(0, _cards.Length - TaskLayout.VisibleCards);
+            bool showLeft = showVisible && maxScroll > 0 && _cardScroll > 0.01f;
+            bool showRight = showVisible && maxScroll > 0 && _cardScroll < maxScroll - 0.01f;
+            int slide = LeadCtl.Slide;
+            if (slide != _carouselCueSlide)
+            {
+                _carouselCueSlide = slide;
+                Box pb = _taskLayout.Panel(TaskLayout.MaxRows, slide);
+                int midY = pb.Y + pb.H / 2;
+                int leftSlot = Math.Max(4, _taskLayout.ViewportLeft - 36);
+                int rightSlot = Math.Min(_taskLayout.WinW - 34, _taskLayout.ViewportLeft + _taskLayout.ViewportW + 6);
+                Efl.evas_object_move(_carouselLeftCue, leftSlot + (30 - _carouselLeftW) / 2, midY - _carouselLeftH / 2);
+                Efl.evas_object_move(_carouselRightCue, rightSlot + (30 - _carouselRightW) / 2, midY - _carouselRightH / 2);
+            }
+            int a = (int)Math.Round(255f * LeadCtl.Presence);
+            int ca = a * 70 / 100;
+            int key = ca * 4 + (showLeft ? 1 : 0) + (showRight ? 2 : 0);
+            if (key == _carouselCueKey) return;
+            _carouselCueKey = key;
+            if (showLeft)
+            {
+                Efl.evas_object_color_set(_carouselLeftCue, ca, ca, ca, ca);
+                Efl.evas_object_text_shadow_color_set(_carouselLeftCue, 0, 0, 0, 150 * ca / 255);
+                Efl.evas_object_show(_carouselLeftCue);
+            }
+            else Efl.evas_object_hide(_carouselLeftCue);
+            if (showRight)
+            {
+                Efl.evas_object_color_set(_carouselRightCue, ca, ca, ca, ca);
+                Efl.evas_object_text_shadow_color_set(_carouselRightCue, 0, 0, 0, 150 * ca / 255);
+                Efl.evas_object_show(_carouselRightCue);
+            }
+            else Efl.evas_object_hide(_carouselRightCue);
         }
 
         /// <summary>
@@ -514,13 +613,193 @@ namespace Launcher
             if (_cards.Length > 1)
             {
                 const int rows = TaskLayout.MaxRows;
-                if (HasCard(CardKind.Tasks)) _taskPanel.Layout.ShowRows = rows;
-                if (HasCard(CardKind.Audio)) _audioCard.Layout.ShowRows = rows;
+                if (HasCard(CardKind.Tasks) && _taskPanel != null) _taskPanel.Layout.ShowRows = rows;
+                if (HasCard(CardKind.Audio) && _audioCard != null) _audioCard.Layout.ShowRows = rows;
                 foreach (ChoiceCard c in _choiceCards) if (c != null) c.Layout.ShowRows = rows;
             }
-            if (HasCard(CardKind.Tasks)) _taskPanel.Apply(_tasksCtl, FocusedCard == CardKind.Tasks);
-            if (HasCard(CardKind.Audio)) _audioCard.Apply(_audioCtl, FocusedCard == CardKind.Audio);
-            for (int i = 0; i < _choiceCards.Length; i++) if (_choiceCards[i] != null) _choiceCards[i].Apply(_cardCtl[i], i == _cardFocus);
+            int shiftX = (int)Math.Round(_cardScroll * TaskLayout.CardPitch);
+            bool showVisible = _tasksOn && LeadCtl != null && LeadCtl.Presence > 0f;
+            if (HasCard(CardKind.Tasks) && _taskPanel != null)
+            {
+                _taskPanel.SetShiftX(shiftX);
+                _taskPanel.Apply(_tasksCtl, FocusedCard == CardKind.Tasks);
+                if (showVisible) _taskPanel.SetVisible(_taskPanel.IsInViewport());
+            }
+            if (HasCard(CardKind.Audio) && _audioCard != null)
+            {
+                _audioCard.SetShiftX(shiftX);
+                _audioCard.Apply(_audioCtl, FocusedCard == CardKind.Audio);
+                if (showVisible) _audioCard.SetVisible(_audioCard.IsInViewport());
+            }
+            for (int i = 0; i < _choiceCards.Length; i++)
+            {
+                ChoiceCard c = _choiceCards[i];
+                if (c == null) continue;
+                c.SetShiftX(shiftX);
+                c.Apply(_cardCtl[i], i == _cardFocus);
+                if (showVisible) c.SetVisible(c.IsInViewport());
+            }
+            ApplyCarouselCues(showVisible);
+        }
+
+        private static void DestroyCards()
+        {
+            if (_taskPanel != null) { _taskPanel.Destroy(); _taskPanel = null; }
+            if (_audioCard != null) { _audioCard.Destroy(); _audioCard = null; }
+            if (_choiceCards != null)
+            {
+                for (int i = 0; i < _choiceCards.Length; i++)
+                {
+                    if (_choiceCards[i] != null) { _choiceCards[i].Destroy(); _choiceCards[i] = null; }
+                }
+            }
+            _choiceCards = new ChoiceCard[0];
+            if (_carouselLeftCue != IntPtr.Zero) { Efl.evas_object_del(_carouselLeftCue); _carouselLeftCue = IntPtr.Zero; }
+            if (_carouselRightCue != IntPtr.Zero) { Efl.evas_object_del(_carouselRightCue); _carouselRightCue = IntPtr.Zero; }
+            _carouselCueKey = -1;
+            _carouselCueSlide = int.MinValue;
+        }
+
+        private static void BuildCards()
+        {
+            int band = _cards.Length > 0 ? DockLayout.HintH : 0;
+            int cardsN = Math.Max(1, _cards.Length);
+            int sharedW = _appsLayout != null ? _appsLayout.WinW : 0;
+            if (HasCard(CardKind.Tasks))
+            {
+                _taskPanel = new TaskPanel(_win, new TaskLayout(_screenW, _screenH, sharedW, band, cardsN, CardAt(CardKind.Tasks)), _res, Log);
+                _taskPanel.Build();
+            }
+            if (HasCard(CardKind.Audio))
+            {
+                _audioCard = new AudioCard(_win, new TaskLayout(_screenW, _screenH, sharedW, band, cardsN, CardAt(CardKind.Audio)), _res, Log);
+                _audioCard.Build();
+            }
+            _choiceCards = new ChoiceCard[_cards.Length];
+            for (int i = 0; i < _cards.Length; i++)
+            {
+                CardSpec spec = _cards[i];
+                if (spec.Kind != CardKind.Picture && spec.Kind != CardKind.Sleep && spec.Kind != CardKind.Shard) continue;
+                string tag = spec.Kind == CardKind.Picture ? "picture" : spec.Kind == CardKind.Sleep ? "sleep" : "shard " + spec.ShardId;
+                string reading = spec.Kind == CardKind.Picture ? "Reading the picture modes…" : spec.Kind == CardKind.Sleep ? "Reading the sleep timer…" : "Reading…";
+                _choiceCards[i] = new ChoiceCard(_win, new TaskLayout(_screenW, _screenH, sharedW, band, cardsN, i), _res, Log, tag, ControlCenter.Title(spec), reading);
+                _choiceCards[i].Build();
+            }
+            if (_cards.Length > TaskLayout.VisibleCards)
+            {
+                IntPtr evas = Efl.evas_object_evas_get(_win);
+                _carouselLeftCue = MakeCarouselCue(evas, "\u2039", out _carouselLeftW, out _carouselLeftH);
+                _carouselRightCue = MakeCarouselCue(evas, "\u203A", out _carouselRightW, out _carouselRightH);
+                _carouselCueKey = -1;
+                _carouselCueSlide = int.MinValue;
+            }
+            ShowCards(false);
+        }
+
+        private static bool SameCards(CardSpec[] a, CardSpec[] b)
+        {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++)
+            {
+                if (a[i].Kind != b[i].Kind) return false;
+                if (a[i].Kind == CardKind.Shard && (a[i].ShardId != b[i].ShardId || a[i].Label != b[i].Label)) return false;
+            }
+            return true;
+        }
+
+        private static void DrainPendingCards()
+        {
+            if (!_cardsPending) return;
+            if (_tasksOn || _anim != IntPtr.Zero || _moveIndex >= 0 || _rowOkTimer != IntPtr.Zero) return;
+            string pending = _cardsPendingArgs;
+            _cardsPending = false;
+            _cardsPendingArgs = null;
+            ReconfigureCards(pending);
+        }
+
+        /// <summary>Live Control center card reconfiguration from the FIFO ("cards ..."): zero process restart.</summary>
+        private static void ReconfigureCards(string args)
+        {
+            if (_homeLaunch != null || _appsDock == null) return;
+            if (_tasksOn || _anim != IntPtr.Zero || _moveIndex >= 0 || _rowOkTimer != IntPtr.Zero)
+            {
+                _cardsPending = true;
+                _cardsPendingArgs = args ?? "";
+                ReloadWhenHidden();
+                Log("cards: reconfigure deferred until dock is idle");
+                return;
+            }
+            _cardsPending = false;
+            _cardsPendingArgs = null;
+            string raw = args ?? "";
+            CardSpec[] next = ControlCenter.Parse(raw, raw.Length == 0);
+            if (SameCards(_cards, next))
+            {
+                Log("cards: unchanged");
+                return;
+            }
+            StopTaskTimers();
+            CancelTaskOk();
+            CancelAudioReread();
+            if (_choicePoll != IntPtr.Zero) { Efl.ecore_timer_del(_choicePoll); _choicePoll = IntPtr.Zero; }
+            DestroyCards();
+            Array.Clear(_choiceFresh, 0, _choiceFresh.Length);
+
+            bool hadCards = _cards != null && _cards.Length > 0;
+            bool hasCards = next.Length > 0;
+            _cards = next;
+            _cardFocus = 0;
+            _cardScroll = 0f;
+            _cardScrollFrom = 0f;
+            _cardScrollTarget = 0;
+            _cardScrollT = 0;
+            int band = hasCards ? DockLayout.HintH : 0;
+            _tasksCtl = new TaskController();
+            _audioCtl = new TaskController();
+            _cardCtl = new TaskController[_cards.Length];
+            _choiceSrcs = new ChoiceSource[_cards.Length];
+            for (int i = 0; i < _cards.Length; i++)
+            {
+                CardKind kind = _cards[i].Kind;
+                _cardCtl[i] = kind == CardKind.Tasks ? _tasksCtl : kind == CardKind.Audio ? _audioCtl : new TaskController();
+                _choiceSrcs[i] = ChoiceSourceFor(_cards[i]);
+            }
+
+            if (hadCards != hasCards)
+            {
+                bool shown = _ctl.IsActive, onAll = _ctl == _allCtl, onInputs = _ctl == _inputsCtl;
+                int at = _ctl.FocusTarget, inputsCurrent = _inputsDock.CurrentIndex;
+                _appsDock.Destroy(); _inputsDock.Destroy(); _allDock.Destroy();
+                PageLayouts();
+                BuildPages();
+                MoveWindow(_appsLayout.WinX, _appsLayout.WinY, _appsLayout.WinW, _appsLayout.WinH);
+                if (inputsCurrent >= 0 && inputsCurrent < _inputs.Length) _inputsDock.CurrentIndex = inputsCurrent;
+                MarkInRow();
+                MarkSources();
+                _ctl = _appsCtl; _dock = _appsDock;
+                _dock.SetVisible(true);
+                if (shown)
+                {
+                    Controller ctl = onAll ? _allCtl : onInputs ? _inputsCtl : _appsCtl;
+                    AppEntry[] page = onAll ? _allApps : onInputs ? _inputs : _apps;
+                    ActivatePage(ctl, onAll ? _allDock : onInputs ? _inputsDock : _appsDock);
+                    ctl.SetFocus(Math.Max(0, Math.Min(at, page.Length - 1)));
+                    _ctl.Rise(1f);
+                    StartClock();
+                    StartAnimator();
+                    ResetIdle();
+                }
+                KeepIconsInUse();
+                _dock.Apply(_ctl);
+            }
+            else if (hasCards)
+            {
+                _appsDock.SetDefaultBelowHint(ControlCenter.HintText(_cards));
+                if (_ctl == _appsCtl && _ctl.IsActive) _appsDock.Apply(_appsCtl);
+            }
+            _taskLayout = new TaskLayout(_screenW, _screenH, _appsLayout.WinW, band, Math.Max(1, _cards.Length), 0);
+            BuildCards();
+            Log("cards: live reconfigured to " + (_cards.Length > 0 ? string.Join(",", Array.ConvertAll(_cards, k => k.ToString())) : "none"));
         }
 
         // The window is mapped for the Dock or the Task manager (not for the start-up pre-map): its flag (OverlayFlag) tells the tuner the keys
@@ -583,6 +862,7 @@ namespace Launcher
             }
             // Lists Vetro wrote while a tile was being moved or the Control center was open are read once the dock has gone
             // (ReloadWhenHidden); a Home pressed before that reads them now, before the dock comes in.
+            if (_cardsPending && !_ctl.IsActive) DrainPendingCards();
             if (_reloadPending && !_ctl.IsActive) ReloadLists();
             // A dock that was closed from the inputs panel opens on the apps again.
             if (_ctl != _appsCtl && !_ctl.IsActive) ActivatePage(_appsCtl, _appsDock);
@@ -662,14 +942,18 @@ namespace Launcher
 
         private static void ReloadWhenHidden()
         {
-            if (!_reloadPending || _reloadTimer != IntPtr.Zero) return;
+            if ((!_reloadPending && !_cardsPending) || _reloadTimer != IntPtr.Zero) return;
             _reloadTimer = Efl.ecore_timer_add(ReloadAfterHideSeconds, ReloadAfterHideCb, IntPtr.Zero);
         }
 
         private static byte OnReloadAfterHide(IntPtr data)
         {
             _reloadTimer = IntPtr.Zero;
-            try { if (_reloadPending && !_dockMapped && !DockActive) ReloadLists(); }
+            try
+            {
+                if (_cardsPending && !_tasksOn && _anim == IntPtr.Zero && _moveIndex < 0 && _rowOkTimer == IntPtr.Zero) DrainPendingCards();
+                if (_reloadPending && !_dockMapped && !DockActive && _anim == IntPtr.Zero) ReloadLists();
+            }
             catch (Exception ex) { Log("lists after hide: " + ex); }
             return 0;
         }
@@ -792,12 +1076,18 @@ namespace Launcher
         private static void OpenTasks()
         {
             ProbeBegin("control center");
+            if (_cardsPending) DrainPendingCards();
+            if (_cards.Length == 0) { ProbeHandlerDone(); return; }
             float pop = Math.Min(_ctl.Presence, 0.55f);
             _ctl.Vanish();
             _dock.SetVisible(false);
             MoveWindow(_taskLayout.WinX, _taskLayout.WinY, _taskLayout.WinW, _taskLayout.WinH);
             _tasksOn = true;
             _cardFocus = 0;
+            _cardScroll = 0f;
+            _cardScrollFrom = 0f;
+            _cardScrollTarget = 0;
+            _cardScrollT = 0;
             OpenCards(pop);
             if (HasCard(CardKind.Tasks))
             {
@@ -829,8 +1119,8 @@ namespace Launcher
                 _choiceSrcs[i].Request();
             }
             StartChoicePoll();
-            ShowCards(true);
             ApplyCards();
+            ShowCards(true);
             StartAnimator();
             ResetIdle();
             Log("control center: " + string.Join(",", Array.ConvertAll(_cards, k => k.ToString())));
@@ -848,6 +1138,7 @@ namespace Launcher
             DropCards();
             ShowCards(false);
             MoveWindow(_appsLayout.WinX, _appsLayout.WinY, _appsLayout.WinW, _appsLayout.WinH);
+            if (_cardsPending) DrainPendingCards();
             _dock.SetVisible(true);
             if (rise)
             {
@@ -966,6 +1257,13 @@ namespace Launcher
                     {
                         if (card == CardKind.Tasks) CancelTaskOk();
                         _cardFocus = next;
+                        int nextScroll = TaskLayout.CardScrollFor(_cardFocus, _cardScrollTarget, _cards.Length);
+                        if (nextScroll != _cardScrollTarget)
+                        {
+                            _cardScrollTarget = nextScroll;
+                            if (Controller.Instant) { _cardScroll = nextScroll; _cardScrollFrom = nextScroll; _cardScrollT = 0; }
+                            else { _cardScrollFrom = _cardScroll; _cardScrollT = 0; }
+                        }
                         ApplyCards();
                         StartAnimator();
                     }
@@ -2217,6 +2515,7 @@ namespace Launcher
                             case Command.Pad: TogglePad(); break;
                             case Command.Rescan: if (_inputFds.Count > 0 || _homeCode > 0 || _learn) WatchNewNodes(); break;
                             case Command.Reload: ReloadLists(); break;
+                            case Command.Cards: ReconfigureCards(Commands.TakeCardsArgs()); break;
                         }
                     }
                 }
@@ -2738,6 +3037,7 @@ namespace Launcher
             _logPath = Path.Combine(_dir, "tvlauncher.log");
             _pidPath = Path.Combine(_dir, "tvlauncher.pid");
             _fifoPath = Path.Combine(_dir, "tvlauncher.fifo");
+            _fifoReadyPath = _fifoPath + ".ready";
             _claimPath = Path.Combine(_dir, "tvlauncher.homeclaim");
             TrimLog();
 
@@ -2828,38 +3128,18 @@ namespace Launcher
                 }
                 _claimHome = Flag(args, "--claim-home");
                 Libc.unlink(_claimPath);   // one left by a launcher that was killed
+                Libc.unlink(_fifoReadyPath);
                 // The remote is opened now, before the pages and the warm-up: a Home pressed meanwhile waits in the node's buffer and is answered
                 // when the loop starts (DrainStartupInput). The fifo is still made after the warm-up: until it has a reader the service sends the
                 // volume and 123 keys to the TV itself, and they must not wait for the start-up instead.
                 SetupInput(args);
 
-                string res = Path.Combine(AppContext.BaseDirectory, "res");
                 string dumpIcons = Arg(args, "--dump-icons");
                 if (dumpIcons != null && Directory.Exists(dumpIcons)) Dock.DumpIconsTo = dumpIcons;
                 // Only what this run can show is built: in custom launcher mode the dock is never drawn (no pages, no cards), and of the
                 // Control center only the cards --cards names. Every use of a card is behind HasCard or the list of cards.
                 if (_homeLaunch == null) BuildPages();
-                int cardsN = Math.Max(1, _cards.Length);
-                if (HasCard(CardKind.Tasks))
-                {
-                    _taskPanel = new TaskPanel(_win, new TaskLayout(screenW, screenH, layout.WinW, band, cardsN, CardAt(CardKind.Tasks)), res, Log);
-                    _taskPanel.Build();
-                }
-                if (HasCard(CardKind.Audio))
-                {
-                    _audioCard = new AudioCard(_win, new TaskLayout(screenW, screenH, layout.WinW, band, cardsN, CardAt(CardKind.Audio)), res, Log);
-                    _audioCard.Build();
-                }
-                _choiceCards = new ChoiceCard[_cards.Length];
-                for (int i = 0; i < _cards.Length; i++)
-                {
-                    CardSpec spec = _cards[i];
-                    if (spec.Kind != CardKind.Picture && spec.Kind != CardKind.Sleep && spec.Kind != CardKind.Shard) continue;
-                    string tag = spec.Kind == CardKind.Picture ? "picture" : spec.Kind == CardKind.Sleep ? "sleep" : "shard " + spec.ShardId;
-                    string reading = spec.Kind == CardKind.Picture ? "Reading the picture modes…" : spec.Kind == CardKind.Sleep ? "Reading the sleep timer…" : "Reading…";
-                    _choiceCards[i] = new ChoiceCard(_win, new TaskLayout(screenW, screenH, layout.WinW, band, cardsN, i), res, Log, tag, ControlCenter.Title(spec), reading);
-                    _choiceCards[i].Build();
-                }
+                BuildCards();
                 _dock = _appsDock;
                 // The flags the tuner reads are cleared now (one left by a launcher that was killed), which also runs their first
                 // use here and not inside the first show.

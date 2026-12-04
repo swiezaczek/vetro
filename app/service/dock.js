@@ -41,6 +41,7 @@ var APP_ID_RE = /^[A-Za-z0-9_.-]{1,120}$/;
 var RUN_DIR = '/home/owner';                          // the dock's own pid, fifo and log
 var PID_FILE = RUN_DIR + '/tvlauncher.pid';
 var FIFO = RUN_DIR + '/tvlauncher.fifo';
+var FIFO_READY = FIFO + '.ready';
 var LOG_FILE = RUN_DIR + '/tvlauncher.log';
 var DLL = 'tvlauncher-dotnet.dll';
 var UNIT = 'vetro-dock';                              // the dock's own systemd unit
@@ -155,6 +156,10 @@ function Dock(options) {
     this.refreshRetryMs = options.refreshRetryMs || 5000;
     this.shards = null;            // the plugin host, once setShards() has been called
     this.shardTimer = null;
+    this.cardVisTimer = null;
+    this.cardsQueue = null;
+    this.liveShownCards = null;
+    this.liveShownPid = null;
     this.lastShardLaunch = null;
     this.wakeHomePending = false;
     this.wakeSeenAt = null;
@@ -172,8 +177,8 @@ Dock.prototype.installed = function () {
 };
 
 var VOLUME_EDGES = ['left', 'right', 'top', 'bottom', 'hidden'];   // where the volume bar sits (the dock's --volume-edge); hidden: the level changes, no bar
-// The Control center's cards (Down on the apps row), in the order they stand on screen; at most three (the dock's --cards).
-var CARDS = ['tasks', 'audio', 'picture', 'sleep'], MAX_CARDS = 3;
+// The Control center's cards (Down on the apps row), in the order they stand on screen; at most four (3 visible at once, scrollable).
+var CARDS = ['tasks', 'audio', 'picture', 'sleep'], MAX_CARDS = 4;
 // A Shard (plugin) can add one card (manifest "controlCenter"): it is named "shard:<plugin id>". A saved list keeps such a name even while
 // its Shard is off or gone, so the choice comes back with the Shard; what the launcher is started with (cardsArg) only has the running ones.
 var SHARD_CARD_RE = /^shard:([a-z][a-z0-9-]{1,31})$/;
@@ -212,6 +217,10 @@ function rowAfter(before, list, samsungKeys) {
 }
 function stateCards(s) { return s && Array.isArray(s.cards) ? cleanCards(s.cards) : (s && s.taskManager === true ? ['tasks'] : []); }
 
+function dockAliveCmd() {
+    return 'p=$(cat ' + PID_FILE + ' 2>/dev/null); [ -n "$p" ] && tr "\\0" " " < /proc/$p/cmdline 2>/dev/null | grep -q ' + DLL + ' && [ -p ' + FIFO + ' ]';
+}
+
 // Read on every remote key the bridge forwards (volume, 123) and by most routes, so the parsed file is kept and read again
 // only when the file changed: a write through writeState drops it, and a write by anyone else changes the file's inode
 // (atomic writes rename a new file), its size or its modification time. A missing file is read again each time.
@@ -241,7 +250,7 @@ Dock.prototype.readState = function () {
             buildPid: s && typeof s.buildPid === 'number' ? s.buildPid : null,
             dllStamp: s && typeof s.dllStamp === 'string' ? s.dllStamp : null,
             // The --cards the running launcher was started with (null: started by a Vetro that did not note it).
-            shownCards: s && typeof s.shownCards === 'string' ? s.shownCards.slice(0, 400) : null,
+            shownCards: s && typeof s.shownCards === 'string' ? s.shownCards.slice(0, 512) : null,
             // The cards the Control center had when it was last on: switching it off and on again (the TV screen's Vetro UI tile) brings them back.
             lastCards: s && Array.isArray(s.lastCards) ? cleanCards(s.lastCards) : [],
             showHomeSources: s && typeof s.showHomeSources === 'boolean' ? s.showHomeSources : this.legacy('home'),
@@ -446,7 +455,7 @@ Dock.prototype.bootSettled = function () {
 Dock.prototype.statusNow = function () {
     var self = this, state = this.readState();
     var base = {installed: this.installed(), enabled: state.enabled, since: state.since, busy: this.busy,
-        error: this.lastError, failures: this.failures, homePictureClears: this.homePictureClears || 0, homePictureAgoSeconds: this.homePictureAt ? Math.round((this.now() - this.homePictureAt) / 1000) : null, apps: this.lastCatalog, fixTizenTube: state.fixTizenTube, noMotion: state.noMotion, nameLabels: state.nameLabels, volumePill: state.volumePill, volumeEdge: state.volumeEdge, numberPad: state.numberPad, taskManager: state.taskManager, cards: this.cardsEffective(state), cardChoices: this.cardChoices(), cardShards: this.cardShards(), cardsPaused: this.cardsPaused(state), maxCards: MAX_CARDS, closeIdleHome: state.closeIdleHome, idleHomeClears: this.idleHomeClears || 0, rowCustomised: !!state.row, showHomeSources: state.showHomeSources, useSourceImages: state.useSourceImages, connectedSourcesOnly: state.connectedSourcesOnly, hideTvSource: state.hideTvSource, appStore: state.appStore, autorunSwitchedOff: state.autorunWas === 1,
+        error: this.lastError, failures: this.failures, homePictureClears: this.homePictureClears || 0, homePictureAgoSeconds: this.homePictureAt ? Math.round((this.now() - this.homePictureAt) / 1000) : null, apps: this.lastCatalog, fixTizenTube: state.fixTizenTube, noMotion: state.noMotion, nameLabels: state.nameLabels, volumePill: state.volumePill, volumeEdge: state.volumeEdge, numberPad: state.numberPad, taskManager: state.taskManager, cards: this.cardsEffective(state), cardChoices: this.cardChoices(), cardShards: this.cardShards(), cardHidden: this.cardHidden(), cardsPaused: this.cardsPaused(state), maxCards: MAX_CARDS, visibleCards: 3, closeIdleHome: state.closeIdleHome, idleHomeClears: this.idleHomeClears || 0, rowCustomised: !!state.row, showHomeSources: state.showHomeSources, useSourceImages: state.useSourceImages, connectedSourcesOnly: state.connectedSourcesOnly, hideTvSource: state.hideTvSource, appStore: state.appStore, autorunSwitchedOff: state.autorunWas === 1,
         mode: state.customApp ? 'custom' : state.enabled ? 'vetro' : 'off', customApp: state.customApp, customSince: state.customSince,
         customHomeDisabled: state.customHomeDisabled,
         entries: this.entries(), inputs: this.inputEntries(), lastShardLaunch: this.lastShardLaunch, bootTimeline: this.timeline,
@@ -473,12 +482,26 @@ Dock.prototype.cardShards = function () {
     list.forEach(function (c) { if (c && typeof c.plugin === 'string' && typeof c.label === 'string') out['shard:' + c.plugin] = c.label; });
     return out;
 };
+// {"shard:<id>": true} for running Shards whose Control center card is currently hidden (e.g. idle Audio Bridge).
+Dock.prototype.cardHidden = function () {
+    var out = {};
+    if (!this.shards || typeof this.shards.hiddenCards !== 'function') return out;
+    var hidden;
+    try { hidden = this.shards.hiddenCards() || {}; } catch (e) { return out; }
+    Object.keys(hidden).forEach(function (id) { if (hidden[id]) out['shard:' + id] = true; });
+    return out;
+};
 // What can be switched on now: the four cards of Vetro and one for each running Shard that has one.
 Dock.prototype.cardChoices = function () { return CARDS.concat(Object.keys(this.cardShards())); };
-// The saved cards the launcher shows now: a Shard's card only while that Shard runs.
+// The saved cards the launcher shows now: a Shard's card only while that Shard runs (Dashboard view; includes temporarily hidden Shards).
 Dock.prototype.cardsEffective = function (state) {
     var shards = this.cardShards();
     return (state || this.readState()).cards.filter(function (c) { return CARDS.indexOf(c) >= 0 || Object.prototype.hasOwnProperty.call(shards, c); });
+};
+// The effective cards that are currently visible on the TV (filters out Shards that called ctx.setCardVisible(false)).
+Dock.prototype.cardsVisible = function (state) {
+    var hidden = this.cardHidden();
+    return this.cardsEffective(state).filter(function (c) { return !Object.prototype.hasOwnProperty.call(hidden, c); });
 };
 // Saved Shard cards that are not shown now, with the label the Shard gave and why: [{card, label, why}].
 Dock.prototype.cardsPaused = function (state) {
@@ -492,11 +515,12 @@ Dock.prototype.cardsPaused = function (state) {
 // The value of the launcher's --cards: "tasks,shard:home-assistant:Home=20Assistant" ('' when no card shows).
 Dock.prototype.cardsArg = function (state) {
     var shards = this.cardShards();
-    return this.cardsEffective(state).map(function (c) { return SHARD_CARD_RE.test(c) ? c + ':' + hexLabel(shards[c]) : c; }).join(',');
+    return this.cardsVisible(state).map(function (c) { return SHARD_CARD_RE.test(c) ? c + ':' + hexLabel(shards[c]) : c; }).join(',');
 };
-// True when the launcher that runs was started with the cards it should show now.
+// True when the launcher that runs already has the cards it should show now (live FIFO state when known, else saved start arg).
 Dock.prototype.cardsShown = function () {
     var state = this.readState(), want = this.cardsArg(state);
+    if (this.liveShownCards !== null) return this.liveShownCards === want;
     return state.shownCards === null ? want.indexOf('shard:') < 0 : state.shownCards === want;
 };
 
@@ -526,7 +550,7 @@ Dock.prototype.startScript = function () {
         (!state.customApp && this.cardsArg(state) ? ' --cards ' + this.cardsArg(state) : ' --no-tasks');
     return [
         this.stopLines(),
-        'rm -f ' + FIFO,
+        'rm -f ' + FIFO + ' ' + FIFO_READY,
         'cd ' + q(this.dir),
         'systemd-run --unit=' + UNIT + ' --collect -p WorkingDirectory=' + q(this.dir) + ' -p KillSignal=SIGKILL -p Nice=-10 -p StandardOutput=null -p StandardError=null -p Restart=on-failure -p RestartSec=200ms ' +
             '/usr/bin/env ' + env + ' /usr/bin/dotnet ' + args + ' >/dev/null 2>&1 || ' +
@@ -543,7 +567,7 @@ Dock.prototype.stopLines = function () {
         'i=0; while [ $i -lt 30 ]; do case "$(systemctl is-active ' + UNIT + '.service 2>/dev/null)" in active|activating|deactivating|reloading) sleep 0.1; i=$((i+1)) ;; *) break ;; esac; done; ' +
         'systemctl reset-failed ' + UNIT + '.service >/dev/null 2>&1 || true; ' +
         'p=$(cat ' + PID_FILE + ' 2>/dev/null || true); if [ -n "$p" ] && tr "\\0" " " < /proc/$p/cmdline 2>/dev/null | grep -q ' + DLL +
-        '; then kill -9 $p; sleep 0.3; fi; rm -f ' + PID_FILE;
+        '; then kill -9 $p; sleep 0.3; fi; rm -f ' + PID_FILE + ' ' + FIFO + ' ' + FIFO_READY;
 };
 
 Dock.prototype.writeCatalog = function () {
@@ -619,7 +643,15 @@ Dock.prototype.launch = function (quick) {
         // Kept in memory too: if the state cannot be saved, the launcher must still be restarted only once per run.
         self.startedHere = true;
         if (self.build) { try { self.rememberBuild(p); } catch (e) {} }
-        try { var st = self.readState(); if (!st.customApp) self.patchState({shownCards: self.cardsArg(st)}); } catch (e) { /* only decides whether a Shard's change restarts the launcher */ }
+        try {
+            var st = self.readState();
+            if (!st.customApp) {
+                var shown = self.cardsArg(st);
+                self.liveShownCards = shown;
+                self.liveShownPid = p && typeof p.pid === 'number' ? p.pid : null;
+                self.patchState({shownCards: shown});
+            }
+        } catch (e) { /* only decides whether a Shard's change restarts the launcher */ }
         return p;
     });
 };
@@ -683,24 +715,53 @@ Dock.prototype.refreshCatalogLater = function () {
 Dock.prototype.setShards = function (host) {
     var self = this;
     this.shards = host;
-    if (!host || typeof host.onInterceptChange !== 'function') return;
-    host.onInterceptChange(function () {
-        var state = self.readState();
-        if (!state.enabled || state.customApp) return;
-        if (self.busy || self.uptime() < BOOT_WINDOW_S) { self.refreshPending = true; self.refreshRetries = 0; return; }
-        if (self.shardTimer) clearTimeout(self.shardTimer);
-        self.shardTimer = setTimeout(function () {
-            self.shardTimer = null;
-            if (self.busy) { self.refreshPending = true; self.refreshRetries = 0; return; }
-            // Plugins start with the service, so this runs at every service start: when the row already shows what
-            // the plugins claim, there is nothing to rebuild and the launcher must not be restarted for it.
-            if (self.claimsShown() && self.cardsShown()) return;
-            // A rebuild that fails here (the root agent not connected yet, right after a service restart) is tried again
-            // by the supervision once the launcher is seen running; it is not an error to show on the Launcher page.
-            self.refresh().catch(function () { self.refreshPending = true; self.refreshRetries = 0; self.lastError = null; });
-        }, 1500);
-        if (self.shardTimer.unref) self.shardTimer.unref();
-    });
+    if (!host) return;
+    if (typeof host.onInterceptChange === 'function') {
+        host.onInterceptChange(function () {
+            var state = self.readState();
+            if (!state.enabled || state.customApp) return;
+            if (self.busy || self.uptime() < BOOT_WINDOW_S) { self.refreshPending = true; self.refreshRetries = 0; return; }
+            if (self.shardTimer) clearTimeout(self.shardTimer);
+            self.shardTimer = setTimeout(function () {
+                self.shardTimer = null;
+                if (self.busy) { self.refreshPending = true; self.refreshRetries = 0; return; }
+                // Plugins start with the service, so this runs at every service start: when the row already shows what
+                // the plugins claim, there is nothing to rebuild and the launcher must not be restarted for it.
+                var claimsOk = self.claimsShown();
+                if (claimsOk && self.cardsShown()) return;
+                if (claimsOk) {
+                    self.syncCardsLive({fallbackRestart: true}).catch(function () { self.refreshPending = true; self.refreshRetries = 0; self.lastError = null; });
+                    return;
+                }
+                // A rebuild that fails here (the root agent not connected yet, right after a service restart) is tried again
+                // by the supervision once the launcher is seen running; it is not an error to show on the Launcher page.
+                self.refresh().catch(function () { self.refreshPending = true; self.refreshRetries = 0; self.lastError = null; });
+            }, 1500);
+            if (self.shardTimer.unref) self.shardTimer.unref();
+        });
+    }
+    if (typeof host.onCardVisibilityChange === 'function') {
+        var scheduleCardVis = function (delayMs, tries) {
+            if (self.cardVisTimer) clearTimeout(self.cardVisTimer);
+            self.cardVisTimer = setTimeout(function () {
+                self.cardVisTimer = null;
+                var cur = self.readState();
+                if (!cur.enabled || cur.customApp) return;
+                if (self.cardsShown()) return;
+                if (self.busy) {
+                    if (tries < 20) scheduleCardVis(250, tries + 1);
+                    return;
+                }
+                self.syncCardsLive({fallbackRestart: false}).catch(function () {});
+            }, delayMs);
+            if (self.cardVisTimer.unref) self.cardVisTimer.unref();
+        };
+        host.onCardVisibilityChange(function () {
+            var state = self.readState();
+            if (!state.enabled || state.customApp) return;
+            scheduleCardVis(100, 0);
+        });
+    }
 };
 
 // True when the saved row (and All apps list when present) marks as taken exactly the apps that running plugins claim now.
@@ -783,6 +844,8 @@ Dock.prototype.enable = function () {
 Dock.prototype.stopDock = function () {
     var self = this;
     this.changes++;
+    this.liveShownCards = null;
+    this.liveShownPid = null;
     return this.execute(wrap(this.stopLines()), 8000).then(function (r) { check(r, 'Stop'); }).then(function () {
         // Best effort: Samsung's Home needs its preview updater back once the dock no longer covers it.
         return self.execute(wrap(PREVIEW_ON), 8000).catch(function () {});
@@ -1072,8 +1135,44 @@ Dock.prototype.setCloseIdleHome = function (on) {
     return this.status();
 };
 
-// The Control center: Down from the apps row shows up to three cards side by side (the Task manager, the Audio output). A start
-// argument (--cards, or --no-tasks when there is none), so a running Vetro launcher is restarted.
+// Sends "cards <arg>" down the launcher's control pipe so Control center card changes apply live with zero restart flash.
+Dock.prototype.tellCards = function (cardsArg) {
+    var arg = typeof cardsArg === 'string' ? cardsArg : '';
+    var payload = arg ? 'cards ' + arg : 'cards';
+    var line = 'if ' + dockAliveCmd() + ' && [ "$(cat ' + FIFO_READY + ' 2>/dev/null)" = "$p" ]; then ( exec 3<>' + FIFO + ' && echo ' + q(payload) + ' >&3 ) && echo "live $p"; fi; true';
+    return this.execute(line, 5000).then(function (r) {
+        var m = /\blive (\d+)\b/.exec(r && r.stdout || '');
+        return m ? {live: true, pid: +m[1]} : {live: false, pid: null};
+    }, function () { return {live: false, pid: null}; });
+};
+
+// Serialized live push of the current visible card list to the running launcher. Keeps liveShownCards/liveShownPid in memory only
+// (zero flash writes to stateFile on idle/active transitions). Optional fallbackRestart restarts when the dock cannot accept live FIFO updates.
+Dock.prototype.syncCardsLive = function (opts) {
+    var self = this, fallbackRestart = !!(opts && opts.fallbackRestart), allowBusy = !!(opts && opts.allowBusy);
+    var run = function () {
+        var state = self.readState();
+        if (!state.enabled || state.customApp) return Promise.resolve({live: false, skipped: true});
+        if (self.busy && !allowBusy) return Promise.resolve({live: false, busy: true});
+        var want = self.cardsArg(state);
+        return self.tellCards(want).then(function (r) {
+            if (r && r.live) {
+                self.liveShownCards = want;
+                if (typeof r.pid === 'number') self.liveShownPid = r.pid;
+                return {live: true, pid: r.pid, cards: want};
+            }
+            if (fallbackRestart && !self.busy) {
+                return self.refresh().then(function () { return {live: false, restarted: true, cards: want}; });
+            }
+            return {live: false, pid: null, cards: want};
+        });
+    };
+    this.cardsQueue = (this.cardsQueue || Promise.resolve()).then(run, run);
+    return this.cardsQueue;
+};
+
+// The Control center: Down from the apps row shows up to four cards (3 visible at once, scrollable). Updates live over the FIFO
+// when the launcher accepts it, falling back to a restart only when the running process cannot take the pipe command.
 Dock.prototype.setCards = function (list) {
     var self = this;
     if (!Array.isArray(list)) return Promise.reject(new Error('Unknown card'));
@@ -1092,8 +1191,23 @@ Dock.prototype.setCards = function (list) {
     var last = saved.length ? saved : state.cards.length ? state.cards : state.lastCards;
     try { this.patchState({cards: saved, taskManager: saved.indexOf('tasks') >= 0, lastCards: last}); }
     catch (e) { return Promise.reject(e); }
-    if (!state.enabled) return this.status();
-    return this.refreshOr(function () { self.patchState({cards: state.cards, taskManager: state.taskManager, lastCards: state.lastCards}); });
+    if (!state.enabled || state.customApp) return this.status();
+    var run = function () {
+        var cur = self.readState();
+        if (!cur.enabled || cur.customApp) return self.status();
+        var want = self.cardsArg(cur);
+        return self.tellCards(want).then(function (r) {
+            if (r && r.live) {
+                self.liveShownCards = want;
+                if (typeof r.pid === 'number') self.liveShownPid = r.pid;
+                try { self.patchState({shownCards: want}); } catch (e) {}
+                return self.status();
+            }
+            return self.refreshOr(function () { self.patchState({cards: state.cards, taskManager: state.taskManager, lastCards: state.lastCards}); });
+        });
+    };
+    this.cardsQueue = (this.cardsQueue || Promise.resolve()).then(run, run);
+    return this.cardsQueue;
 };
 
 // The card of a Shard for the launcher, as text (the launcher has no JSON parser): lines of tab-separated fields, always answered, so that
@@ -1482,7 +1596,16 @@ Dock.prototype.supervise = function (agentConnected) {
             self.relisted = true; self.refreshPending = false;
             return self.launch(false).then(function () { self.failures = 0; self.superviseFailed = false; self.lastError = null; self.up(); return 'started'; });
         }
-        if (p.running) { self.failures = 0; if (self.superviseFailed) { self.superviseFailed = false; self.lastError = null; } self.up(); self.refreshCatalogLater(); return self.closeHomeOnce(p.samsungHome).then(function () { return self.maintainIdleHome(state); }).then(function () { return self.showAtPowerOn(state); }).then(function () { return 'running'; }); }
+        if (p.running) {
+            self.failures = 0; if (self.superviseFailed) { self.superviseFailed = false; self.lastError = null; } self.up(); self.refreshCatalogLater();
+            var needCardsSync = !custom && (!self.cardsShown() || (typeof p.pid === 'number' && self.liveShownPid !== null && p.pid !== self.liveShownPid));
+            if (!needCardsSync && !custom && typeof p.pid === 'number' && self.liveShownPid === null) self.liveShownPid = p.pid;
+            return (needCardsSync ? self.syncCardsLive({fallbackRestart: false, allowBusy: true}).catch(function () {}) : Promise.resolve())
+                .then(function () { return self.closeHomeOnce(p.samsungHome); })
+                .then(function () { return self.maintainIdleHome(state); })
+                .then(function () { return self.showAtPowerOn(state); })
+                .then(function () { return 'running'; });
+        }
         return self.launch(true).then(function () { self.failures = 0; self.superviseFailed = false; self.lastError = null; self.up(); self.refreshCatalogLater(); return 'started'; });
     }).then(function (result) {
         return custom ? self.checkCustomApp(state.customApp).then(function (gone) { return gone || result; }) : result;

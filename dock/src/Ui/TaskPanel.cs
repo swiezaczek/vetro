@@ -170,6 +170,13 @@ namespace Launcher.Ui
                 if (o != IntPtr.Zero) Efl.evas_object_del(o);
         }
 
+        protected override void DestroyRows()
+        {
+            foreach (Row r in _rows) DeleteRow(r);
+            _rows.Clear();
+            _byId.Clear();
+        }
+
         /// <param name="focused">This card has the focus: its selected row is on the ice capsule.</param>
         public void Apply(TaskController c, bool focused)
         {

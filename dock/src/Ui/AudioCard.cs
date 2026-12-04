@@ -83,6 +83,17 @@ namespace Launcher.Ui
             _rows[row].Key = -1;
         }
 
+        protected override void DestroyRows()
+        {
+            foreach (Row r in _rows)
+            {
+                if (r.Icon != IntPtr.Zero) Efl.evas_object_del(r.Icon);
+                if (r.Text != IntPtr.Zero) Efl.evas_object_del(r.Text);
+                if (r.Check != IntPtr.Zero) Efl.evas_object_del(r.Check);
+            }
+            _rows.Clear();
+        }
+
         public void Apply(TaskController c, bool focused)
         {
             int n = _rows.Count, slide = c.Slide;
