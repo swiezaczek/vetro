@@ -26,7 +26,10 @@ namespace Launcher.Ui
             : base(win, layout, assets, log, tag) { _heading = title; _reading = reading; }
 
         public int Count { get { return _rows.Count; } }
+        public bool Busy { get { return _busyRow >= 0; } }
+        public bool StateChoosable { get { return _state.Choosable; } }
         public bool Choosable { get { return _state.Choosable && _busyRow < 0; } }
+        public bool SameState(ChoiceState st) { return _state.SameAs(st); }
         public ChoiceRow RowAt(int i) { return i >= 0 && i < _state.Rows.Count ? _state.Rows[i] : null; }
         public int ActiveRow { get { int i = _state.Rows.FindIndex(r => r.Active); return i < 0 ? 0 : i; } }
 
@@ -64,8 +67,9 @@ namespace Launcher.Ui
                 _rows[i].TextH = Efl.evas_object_text_vert_advance_get(_rows[i].Text);
                 _rows[i].Key = -1;
             }
-            SetSub(_state.Note ?? "");
-            if (_state.Rows.Count == 0) SetEmpty(_state.Note.Length > 0 ? _state.Note : _reading);
+            string note = _state.Note ?? "";
+            SetSub(note);
+            if (_state.Rows.Count == 0) SetEmpty(note.Length > 0 ? note : _reading);
             Changed();
             Retint();
         }

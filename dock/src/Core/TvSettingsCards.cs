@@ -12,6 +12,13 @@ namespace Launcher.Core
         public bool Active;
         /// <summary>A Shard card's own name for the row (what a choice sends back); null on the TV's own cards.</summary>
         public string Id;
+
+        public bool SameAs(ChoiceRow other)
+        {
+            return other != null && Value == other.Value && Active == other.Active
+                && string.Equals(Label, other.Label, StringComparison.Ordinal)
+                && string.Equals(Id, other.Id, StringComparison.Ordinal);
+        }
     }
 
     /// <summary>What a choice card shows after a read: its rows, a line for the header, and whether the rows can be chosen.</summary>
@@ -21,6 +28,18 @@ namespace Launcher.Core
         public string Note = "";
         /// <summary>False: the rows are only shown (the TV's own menu holds the setting now, or nothing could be read).</summary>
         public bool Choosable = true;
+
+        public bool SameAs(ChoiceState other)
+        {
+            if (other == null || Choosable != other.Choosable || !string.Equals(Note ?? "", other.Note ?? "", StringComparison.Ordinal))
+                return false;
+            int n = Rows == null ? 0 : Rows.Count;
+            int m = other.Rows == null ? 0 : other.Rows.Count;
+            if (n != m) return false;
+            for (int i = 0; i < n; i++)
+                if (Rows[i] == null ? other.Rows[i] != null : !Rows[i].SameAs(other.Rows[i])) return false;
+            return true;
+        }
     }
 
     /// <summary>
@@ -157,12 +176,18 @@ namespace Launcher.Core
             return list;
         }
 
+        /// <summary>The current picture mode id from a <c>GetPictureMode</c> answer, or -1 when unavailable.</summary>
+        public static int CurrentId(string getAnswer)
+        {
+            List<int> cur = Numbers(getAnswer);
+            return cur.Count >= 2 && cur[1] == 0 ? cur[0] : -1;
+        }
+
         /// <summary>The card's rows from the two reads: the offered modes, one row per name, the current one ticked.</summary>
         public static ChoiceState Build(string getAnswer, string checkAnswer)
         {
             var st = new ChoiceState();
-            List<int> cur = Numbers(getAnswer);
-            int current = cur.Count >= 2 && cur[1] == 0 ? cur[0] : -1;
+            int current = CurrentId(getAnswer);
             string[] lines = (checkAnswer ?? "").Replace("\r", "").Split('\n');
             var seen = new HashSet<string>();
             for (int i = 0, k = 0; i < lines.Length && k < Candidates.Length; i++)
@@ -195,6 +220,110 @@ namespace Launcher.Core
         private static void MarkActive(ChoiceState st, string name)
         {
             foreach (ChoiceRow r in st.Rows) if (r.Label == name) r.Active = true;
+        }
+    }
+
+    /// <summary>
+    /// Reads Picture mode using <c>CheckPictureModeByGroup</c> when the TV supports it (one ~35 ms round-trip),
+    /// falling back to per-mode <c>CheckPictureModeByMode</c> calls on older firmware. On live refreshes where the
+    /// group call is unsupported and the current mode id has not changed, the previous offered-mode list is reused
+    /// so background polling only makes a single <c>GetPictureMode</c> call.
+    /// </summary>
+    internal sealed class PictureModeReader
+    {
+        private readonly Func<string, string> _shell;
+        private string _lastChecks;
+        private int _lastCurrent = -1;
+        private bool _groupUnsupported;
+
+        public PictureModeReader(Func<string, string> shell) { _shell = shell; }
+
+        public ChoiceState Read(bool fresh)
+        {
+            if (fresh)
+            {
+                _groupUnsupported = false;
+                _lastChecks = null;
+                _lastCurrent = -1;
+            }
+
+            string get;
+            string checks = null;
+            int current;
+
+            if (!_groupUnsupported)
+            {
+                string raw = _shell(PictureModes.GetAndCheckGroupCommand()) ?? "";
+                int split = raw.IndexOf("__GROUP__", StringComparison.Ordinal);
+                get = split >= 0 ? raw.Substring(0, split) : raw;
+                string groupRaw = split >= 0 ? raw.Substring(split + 9) : "";
+                current = PictureModes.CurrentId(get);
+                if (current < 0) { _lastChecks = null; _lastCurrent = -1; return PictureModes.Build(get, ""); }
+                checks = PictureModes.ParseGroupReply(groupRaw);
+                if (checks == null) _groupUnsupported = true;
+            }
+            else
+            {
+                get = _shell(PictureModes.GetCommand()) ?? "";
+                current = PictureModes.CurrentId(get);
+                if (current < 0) { _lastChecks = null; _lastCurrent = -1; return PictureModes.Build(get, ""); }
+            }
+
+            if (checks == null)
+            {
+                if (!fresh && _lastChecks != null && current == _lastCurrent)
+                    checks = _lastChecks;
+                else
+                    checks = _shell(PictureModes.CheckCommand()) ?? "";
+            }
+
+            ChoiceState st = PictureModes.Build(get, checks);
+            if (st.Rows.Count > 0) { _lastChecks = checks; _lastCurrent = current; }
+            else { _lastChecks = null; _lastCurrent = -1; }
+            return st;
+        }
+    }
+
+    /// <summary>
+    /// Decides where a ChoiceCard's selection cursor should sit after an asynchronous state arrives.
+    /// On initial open, when the card just became choosable, or while the user has not moved the cursor away,
+    /// the cursor follows the active row; once the user navigates Up/Down manually, background refreshes never steal focus.
+    /// </summary>
+    internal static class ChoiceSelection
+    {
+        public static int TargetRow(bool fromRefresh, ref bool userMoved, bool wasChoosable, bool nowChoosable, int currentSelected, int activeRow)
+        {
+            if (!wasChoosable && nowChoosable)
+            {
+                userMoved = false;
+                return activeRow;
+            }
+            if (!userMoved) return activeRow;
+            if (!fromRefresh && currentSelected == activeRow) userMoved = false;
+            return -1;
+        }
+
+        /// <summary>True when <paramref name="key"/> is an external remote key rather than one of the Control center's own navigation or exit keys.</summary>
+        public static bool IsExternalKey(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return false;
+            switch (key)
+            {
+                case "Up":
+                case "Down":
+                case "Left":
+                case "Right":
+                case "Return":
+                case "KP_Enter":
+                case "Select":
+                case "Escape":
+                case "XF86Back":
+                case "XF86Home":
+                case "XF86Exit":
+                    return false;
+                default:
+                    return true;
+            }
         }
     }
 

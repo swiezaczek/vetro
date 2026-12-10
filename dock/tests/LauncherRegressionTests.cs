@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Threading;
 using Launcher.Core;
 
 namespace Launcher.Tests
@@ -339,6 +340,368 @@ namespace Launcher.Tests
                 }
                 foreach (string k in new[] { "KP_Enter", "Select", "BackSpace", "Escape", "XF86Exit", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" })
                     T.True(seen.Contains(k), "GrabKeys includes " + k);
+            });
+
+            T.Run("choice state equality detects live setting changes without false positives", () =>
+            {
+                ChoiceState Make(int active, string note, bool choosable, string id0)
+                {
+                    return new ChoiceState
+                    {
+                        Note = note,
+                        Choosable = choosable,
+                        Rows = new List<ChoiceRow>
+                        {
+                            new ChoiceRow { Label = "Dynamic", Value = 65536, Active = active == 0, Id = id0 },
+                            new ChoiceRow { Label = "Movie", Value = 65538, Active = active == 1 }
+                        }
+                    };
+                }
+                T.True(Make(0, "", true, null).SameAs(Make(0, "", true, null)), "identical states match");
+                T.True(!Make(0, "", true, null).SameAs(Make(1, "", true, null)), "active row change detected");
+                T.True(!Make(0, "", true, null).SameAs(Make(0, "Set in Samsung's menu", true, null)), "note change detected");
+                T.True(!Make(0, "", true, null).SameAs(Make(0, "", false, null)), "choosable change detected");
+                T.True(!Make(0, "", true, "a").SameAs(Make(0, "", true, "b")), "shard row id change detected");
+                T.True(!Make(0, "", true, null).SameAs(null), "null state does not match");
+                var shorter = Make(0, "", true, null);
+                shorter.Rows.RemoveAt(1);
+                T.True(!Make(0, "", true, null).SameAs(shorter), "row count change detected");
+                var withNull = new ChoiceState { Rows = new List<ChoiceRow> { null } };
+                T.True(withNull.SameAs(new ChoiceState { Rows = new List<ChoiceRow> { null } }), "null row entries compare safely");
+                T.True(!withNull.SameAs(new ChoiceState { Rows = new List<ChoiceRow> { new ChoiceRow { Label = "A" } } }), "null vs non-null row differs");
+            });
+
+            T.Run("picture mode reader: live refresh via group reply and older-firmware fallback", () =>
+            {
+                string GroupReply(params int[] offered)
+                {
+                    var sb = new System.Text.StringBuilder("   array [\n");
+                    for (int i = 0; i < PictureModes.Candidates.Length; i++)
+                        sb.Append("      int32 ").Append(Array.IndexOf(offered, PictureModes.Candidates[i]) >= 0 ? 1 : 0).Append('\n');
+                    return sb.Append("   ]\n   int32 0\n").ToString();
+                }
+                string BusctlChecks(params int[] offered)
+                {
+                    var sb = new System.Text.StringBuilder();
+                    for (int i = 0; i < PictureModes.Candidates.Length; i++)
+                        sb.Append("i ").Append(Array.IndexOf(offered, PictureModes.Candidates[i]) >= 0 ? 1 : 0).Append('\n');
+                    return sb.ToString();
+                }
+
+                // Tizen 8/9: CheckPictureModeByGroup works, one round-trip per refresh picks up shortcut changes immediately.
+                int currentMode = 65537; // Standard
+                int groupCalls = 0, fallbackCalls = 0, getOnlyCalls = 0;
+                var reader = new PictureModeReader(cmd =>
+                {
+                    if (cmd.Contains("__GROUP__")) { groupCalls++; return "ii " + currentMode + " 0\n__GROUP__\n" + GroupReply(65536, 65537, 65538); }
+                    if (cmd.Contains("CheckPictureModeByMode")) { fallbackCalls++; return BusctlChecks(65536, 65537, 65538); }
+                    getOnlyCalls++; return "ii " + currentMode + " 0\n";
+                });
+                ChoiceState s1 = reader.Read(true);
+                T.Eq(groupCalls, 1, "initial open uses combined group command");
+                T.Eq(fallbackCalls, 0, "no per-mode fallback when group succeeds");
+                T.True(s1.Rows[1].Label == "Standard" && s1.Rows[1].Active, "Standard active initially");
+
+                currentMode = 65538; // remote shortcut switched to Movie
+                ChoiceState s2 = reader.Read(false);
+                T.Eq(groupCalls, 2, "live refresh uses combined group command");
+                T.True(s2.Rows[2].Label == "Movie" && s2.Rows[2].Active && !s2.Rows[1].Active, "Movie active live after shortcut");
+
+                // Older firmware: CheckPictureModeByGroup unsupported -> unchanged live refresh uses GetCommand only (no 22-call storm).
+                int legacyMode = 65537;
+                bool gameLocked = false;
+                groupCalls = 0; fallbackCalls = 0; getOnlyCalls = 0;
+                var legacy = new PictureModeReader(cmd =>
+                {
+                    if (cmd.Contains("__GROUP__")) { groupCalls++; return "ii " + legacyMode + " 0\n__GROUP__\nx\n"; }
+                    if (cmd.Contains("CheckPictureModeByMode")) { fallbackCalls++; return gameLocked ? BusctlChecks(65536, 65537, 65538) : BusctlChecks(65536, 65537, 65538); }
+                    getOnlyCalls++; return "ii " + legacyMode + " 0\n";
+                });
+                ChoiceState l1 = legacy.Read(true);
+                T.Eq(groupCalls, 1, "legacy probes group once on open");
+                T.Eq(fallbackCalls, 1, "legacy falls back to per-mode check on open");
+                T.True(l1.Rows[1].Active, "legacy Standard active");
+
+                ChoiceState l2 = legacy.Read(false);
+                T.Eq(getOnlyCalls, 1, "unchanged legacy refresh runs single GetPictureMode");
+                T.Eq(fallbackCalls, 1, "unchanged legacy refresh skips 22-call CheckCommand");
+                T.True(l2.SameAs(l1), "unchanged legacy state matches");
+
+                legacyMode = 65538; // remote shortcut switched to Movie
+                ChoiceState l3 = legacy.Read(false);
+                T.Eq(getOnlyCalls, 2, "changed legacy refresh reads GetPictureMode");
+                T.Eq(fallbackCalls, 2, "changed legacy refresh refreshes offered list");
+                T.True(l3.Rows[2].Label == "Movie" && l3.Rows[2].Active, "legacy Movie active after shortcut");
+
+                // Game mode lock -> unlock via remote shortcut
+                legacyMode = 65547; gameLocked = true;
+                ChoiceState l4 = legacy.Read(false);
+                T.True(!l4.Choosable && l4.Rows.Count == 1 && l4.Rows[0].Label == "Game", "Game mode locks list");
+                legacyMode = 65536; gameLocked = false;
+                ChoiceState l5 = legacy.Read(false);
+                T.True(l5.Choosable && l5.Rows.Count == 3 && l5.Rows[0].Label == "Dynamic" && l5.Rows[0].Active, "exiting Game mode unlocks and ticks Dynamic");
+
+                // avocd timeout / GetPictureMode failure must not run 22-call fallback and must invalidate cached checks
+                int badFallback = 0;
+                bool avocFailed = false;
+                bool offeredChanged = false;
+                var failing = new PictureModeReader(cmd =>
+                {
+                    if (cmd.Contains("__GROUP__")) return avocFailed ? "x\n__GROUP__\nx\n" : "ii 65537 0\n__GROUP__\nx\n";
+                    if (cmd.Contains("CheckPictureModeByMode"))
+                    {
+                        badFallback++;
+                        return offeredChanged ? BusctlChecks(65537, 65538, 655360) : BusctlChecks(65536, 65537);
+                    }
+                    return avocFailed ? "x\n" : "ii 65537 0\n";
+                });
+                ChoiceState okInit = failing.Read(true);
+                T.Eq(badFallback, 1, "initial legacy read checks candidates");
+                T.Eq(okInit.Rows.Count, 2, "initial legacy read has 2 rows");
+                avocFailed = true;
+                ChoiceState f1 = failing.Read(false);
+                T.True(!f1.Choosable && f1.Rows.Count == 0 && f1.Note == "Not available", "failed GetPictureMode reports Not available");
+                T.Eq(badFallback, 1, "failed GetPictureMode never wastes time on 22-call CheckCommand");
+                // After transient avocd failure (e.g. source change), recovery with same current id must re-check offered list.
+                avocFailed = false;
+                offeredChanged = true;
+                ChoiceState recovered = failing.Read(false);
+                T.Eq(badFallback, 2, "recovery after GetPictureMode failure re-checks offered modes instead of reusing stale cache");
+                T.Eq(recovered.Rows.Count, 3, "recovered read picks up new offered modes");
+            });
+
+            T.Run("choice selection: follows live shortcut changes unless user navigated manually", () =>
+            {
+                bool moved = false;
+                T.Eq(ChoiceSelection.TargetRow(false, ref moved, false, true, 0, 2), 2, "initial open selects active row");
+                T.True(!moved, "initial open keeps userMoved clear");
+
+                T.Eq(ChoiceSelection.TargetRow(true, ref moved, true, true, 2, 3), 3, "live shortcut refresh follows active row when user has not moved");
+
+                moved = true;
+                T.Eq(ChoiceSelection.TargetRow(true, ref moved, true, true, 1, 3), -1, "live refresh never steals focus after user pressed Up/Down");
+                T.True(moved, "userMoved stays set during background refresh");
+
+                // Fast manual navigation on cached choosable rows before open read completes must not snap focus back.
+                moved = true;
+                T.Eq(ChoiceSelection.TargetRow(false, ref moved, true, true, 1, 2), -1, "open read on cached rows respects user navigation made before reply");
+                T.True(moved, "userMoved preserved when user navigated before open reply");
+
+                // User pressed OK on row 1, TV switched to row 1: cursor is back on active row so future shortcuts follow again.
+                T.Eq(ChoiceSelection.TargetRow(false, ref moved, true, true, 1, 1), -1, "choice response keeps cursor on chosen row");
+                T.True(!moved, "successful choice on selected row re-enables shortcut tracking");
+
+                // User pressed OK on row 1, TV rejected switch (still on row 3): cursor stays put, userMoved preserved.
+                moved = true;
+                T.Eq(ChoiceSelection.TargetRow(false, ref moved, true, true, 1, 3), -1, "rejected choice keeps cursor where user pressed OK");
+                T.True(moved, "rejected choice keeps userMoved");
+
+                // Card unlocks from Game mode (wasChoosable=false -> nowChoosable=true): resets userMoved and lands on active row.
+                moved = true;
+                T.Eq(ChoiceSelection.TargetRow(true, ref moved, false, true, 0, 2), 2, "unlocking card selects active row");
+                T.True(!moved, "unlocking card clears userMoved");
+
+                // External key classification: Control center nav/control keys must never schedule spurious shortcut refreshes.
+                foreach (string own in new[] { "Up", "Down", "Left", "Right", "Return", "KP_Enter", "Select", "Escape", "XF86Back", "XF86Home", "XF86Exit", "", null })
+                    T.True(!ChoiceSelection.IsExternalKey(own), "Control center key excluded from shortcut refresh: " + (own ?? "<null>"));
+                foreach (string ext in new[] { "XF86PictureMode", "XF86Menu", "XF86Tools", "XF86Red", "XF86Green", "XF86Sleep" })
+                    T.True(ChoiceSelection.IsExternalKey(ext), "external remote shortcut triggers refresh: " + ext);
+            });
+
+            T.Run("choice worker: live refresh, quiet logging, and non-dropping OK choice mid-refresh", () =>
+            {
+                ChoiceState MakeState(int active)
+                {
+                    return new ChoiceState
+                    {
+                        Rows = new List<ChoiceRow>
+                        {
+                            new ChoiceRow { Label = "Standard", Value = 65537, Active = active == 65537 },
+                            new ChoiceRow { Label = "Movie", Value = 65538, Active = active == 65538 }
+                        }
+                    };
+                }
+
+                ChoiceState WaitTake(ChoiceWorker w, out bool fromRefresh)
+                {
+                    long deadline = Environment.TickCount64 + 3000;
+                    while (Environment.TickCount64 < deadline)
+                    {
+                        bool busy = w.Busy;
+                        ChoiceState st = w.TryTake(out fromRefresh);
+                        if (st != null) return st;
+                        if (!busy) { st = w.TryTake(out fromRefresh); return st; }
+                        Thread.Sleep(5);
+                    }
+                    fromRefresh = false;
+                    return null;
+                }
+
+                int mode = 65537;
+                var logs = new List<string>();
+                var enteredRefresh = new ManualResetEventSlim(false);
+                var releaseRefresh = new ManualResetEventSlim(true);
+                int setCalls = 0;
+
+                var worker = new ChoiceWorker("picture mode",
+                    fresh =>
+                    {
+                        if (!fresh)
+                        {
+                            enteredRefresh.Set();
+                            releaseRefresh.Wait(3000);
+                        }
+                        return MakeState(mode);
+                    },
+                    id => "set " + id,
+                    cmd =>
+                    {
+                        setCalls++;
+                        mode = int.Parse(cmd.Substring(4));
+                        return "i 0\n";
+                    },
+                    msg => { lock (logs) logs.Add(msg); });
+
+                // 1. Initial open read logs once.
+                bool fromRefresh;
+                T.True(worker.Request(), "initial open request accepted");
+                ChoiceState r1 = WaitTake(worker, out fromRefresh);
+                T.True(r1 != null && r1.Rows[0].Active && !fromRefresh, "initial read returns Standard");
+                T.Eq(logs.Count, 1, "initial read logged");
+
+                // 2. Unchanged live refresh stays quiet (no log spam).
+                T.True(worker.RequestRefresh(), "unchanged live refresh accepted");
+                ChoiceState r2 = WaitTake(worker, out fromRefresh);
+                T.True(r2 != null && r2.Rows[0].Active && fromRefresh, "unchanged refresh returns fromRefresh=true");
+                T.Eq(logs.Count, 1, "unchanged refresh produces no log spam");
+
+                // 3. External remote shortcut changes mode -> live refresh picks it up and logs the change.
+                mode = 65538;
+                T.True(worker.RequestRefresh(), "live refresh after shortcut accepted");
+                ChoiceState r3 = WaitTake(worker, out fromRefresh);
+                T.True(r3 != null && r3.Rows[1].Active && fromRefresh, "live refresh detects Movie");
+                T.Eq(logs.Count, 2, "changed refresh logs once");
+
+                // 4. User presses OK (Request(row)) WHILE a background refresh is mid-flight:
+                //    must NOT be dropped, must NOT leak stale pre-switch state, and must reject a duplicate choice.
+                enteredRefresh.Reset();
+                releaseRefresh.Reset();
+                T.True(worker.RequestRefresh(), "blocking refresh started");
+                T.True(enteredRefresh.Wait(3000), "worker entered background refresh");
+                T.True(!worker.RequestRefresh(), "second refresh skipped while busy");
+                T.True(worker.Request(new ChoiceRow { Label = "Standard", Value = 65537 }), "OK choice queued mid-refresh instead of dropped");
+                T.True(!worker.Request(new ChoiceRow { Label = "Movie", Value = 65538 }), "duplicate OK choice rejected while choosing");
+
+                releaseRefresh.Set();
+                ChoiceState r4 = WaitTake(worker, out fromRefresh);
+                T.True(r4 != null && r4.Rows[0].Active && !fromRefresh, "queued choice runs and returns post-switch Standard with fromRefresh=false");
+                T.Eq(setCalls, 1, "setCommand ran exactly once for queued choice");
+
+                // 5. Unconsumed refresh result sitting in _ready is discarded when Request(row) begins,
+                //    so OnChoicePoll cannot clear "Switching…" with stale state.
+                mode = 65537;
+                T.True(worker.RequestRefresh(), "refresh populates _ready");
+                long waitIdle = Environment.TickCount64 + 3000;
+                while (worker.Busy && Environment.TickCount64 < waitIdle) Thread.Sleep(5);
+                // Do NOT call TryTake() — simulate user pressing OK before next poll tick.
+                var enterSet = new ManualResetEventSlim(false);
+                var releaseSet = new ManualResetEventSlim(false);
+                var worker2 = new ChoiceWorker("picture mode",
+                    fresh => MakeState(mode),
+                    id => "set " + id,
+                    cmd => { enterSet.Set(); releaseSet.Wait(3000); mode = int.Parse(cmd.Substring(4)); return "i 0\n"; },
+                    _ => { });
+                T.True(worker2.RequestRefresh(), "worker2 refresh");
+                waitIdle = Environment.TickCount64 + 3000;
+                while (worker2.Busy && Environment.TickCount64 < waitIdle) Thread.Sleep(5);
+                T.True(worker2.Request(new ChoiceRow { Label = "Movie", Value = 65538 }), "worker2 OK choice starts");
+                T.True(enterSet.Wait(3000), "worker2 entered set");
+                T.Eq(worker2.TryTake(out fromRefresh), null, "stale unconsumed refresh result was cleared before choice finished");
+                releaseSet.Set();
+                ChoiceState r5 = WaitTake(worker2, out fromRefresh);
+                T.True(r5 != null && r5.Rows[1].Active && !fromRefresh, "worker2 returns post-switch Movie");
+
+                // 6. RequestRefresh must NEVER clobber an unconsumed non-refresh result sitting in _ready.
+                int w3Reads = 0;
+                var worker3 = new ChoiceWorker("picture mode",
+                    fresh => { w3Reads++; return MakeState(65538); },
+                    id => "set " + id,
+                    cmd => "i 0\n",
+                    _ => { });
+                T.True(worker3.Request(new ChoiceRow { Label = "Movie", Value = 65538 }), "worker3 choice starts");
+                waitIdle = Environment.TickCount64 + 3000;
+                while (worker3.Busy && Environment.TickCount64 < waitIdle) Thread.Sleep(5);
+                T.True(!worker3.RequestRefresh(false), "periodic refresh refused while non-refresh result unconsumed");
+                T.True(!worker3.RequestRefresh(true), "key refresh refused while non-refresh result unconsumed");
+                T.Eq(w3Reads, 1, "no redundant refresh ran over unconsumed choice result");
+                ChoiceState r6 = worker3.TryTake(out fromRefresh);
+                T.True(r6 != null && r6.Rows[1].Active && !fromRefresh, "unconsumed choice result kept fromRefresh=false intact");
+
+                // 7. Key-triggered RequestRefresh(queueIfBusy: true) during an in-flight refresh coalesces one follow-up read
+                //    so shortcut presses during a slow poll are never dropped, and CancelPendingRefresh drops it on close.
+                int w4Reads = 0;
+                int w4Mode = 65537;
+                var w4Entered = new ManualResetEventSlim(false);
+                var w4Release = new ManualResetEventSlim(false);
+                var worker4 = new ChoiceWorker("picture mode",
+                    fresh =>
+                    {
+                        int n = Interlocked.Increment(ref w4Reads);
+                        if (n == 1) { w4Entered.Set(); w4Release.Wait(3000); }
+                        return MakeState(w4Mode);
+                    },
+                    id => "set " + id,
+                    cmd => "i 0\n",
+                    _ => { });
+                T.True(worker4.RequestRefresh(false), "worker4 initial periodic refresh started");
+                T.True(w4Entered.Wait(3000), "worker4 entered first refresh");
+                w4Mode = 65538; // remote shortcut arrived mid-refresh
+                T.True(worker4.RequestRefresh(true), "key-triggered refresh queued while refresh in flight");
+                T.True(worker4.RequestRefresh(true), "second key-triggered refresh coalesced into single follow-up");
+                w4Release.Set();
+                waitIdle = Environment.TickCount64 + 3000;
+                while (worker4.Busy && Environment.TickCount64 < waitIdle) Thread.Sleep(5);
+                T.Eq(w4Reads, 2, "coalesced key refresh ran exactly one follow-up read");
+                ChoiceState r7 = worker4.TryTake(out fromRefresh);
+                T.True(r7 != null && r7.Rows[1].Active && fromRefresh, "follow-up refresh captured post-shortcut Movie");
+
+                // CancelPendingRefresh cancels a queued follow-up refresh when Control center closes.
+                w4Reads = 0;
+                w4Entered.Reset();
+                w4Release.Reset();
+                T.True(worker4.RequestRefresh(false), "worker4 refresh for cancel test");
+                T.True(w4Entered.Wait(3000), "worker4 entered refresh for cancel test");
+                T.True(worker4.RequestRefresh(true), "follow-up refresh queued before close");
+                worker4.CancelPendingRefresh();
+                w4Release.Set();
+                waitIdle = Environment.TickCount64 + 3000;
+                while (worker4.Busy && Environment.TickCount64 < waitIdle) Thread.Sleep(5);
+                T.Eq(w4Reads, 1, "CancelPendingRefresh prevented extra read after close");
+                worker4.TryTake(out fromRefresh);
+
+                // 8. Fresh reopen (Request(null)) while an earlier choice is already in its post-set read queues a fresh read.
+                int w5Reads = 0;
+                int w5Mode = 65537;
+                var w5InRead = new ManualResetEventSlim(false);
+                var w5ReleaseRead = new ManualResetEventSlim(false);
+                var worker5 = new ChoiceWorker("picture mode",
+                    fresh =>
+                    {
+                        int n = Interlocked.Increment(ref w5Reads);
+                        if (n == 1) { w5InRead.Set(); w5ReleaseRead.Wait(3000); return MakeState(65537); }
+                        return MakeState(w5Mode);
+                    },
+                    id => "set " + id,
+                    cmd => "i 0\n",
+                    _ => { });
+                T.True(worker5.Request(new ChoiceRow { Label = "Standard", Value = 65537 }), "worker5 choice starts");
+                T.True(w5InRead.Wait(3000), "worker5 reached post-set read");
+                w5Mode = 65538; // external change before Control center reopened
+                T.True(worker5.Request(), "fresh reopen queued during in-flight choice");
+                w5ReleaseRead.Set();
+                ChoiceState r8 = WaitTake(worker5, out fromRefresh);
+                T.Eq(w5Reads, 2, "fresh reopen ran a new read after in-flight choice");
+                T.True(r8 != null && r8.Rows[1].Active && !fromRefresh, "fresh reopen returned post-reopen Movie");
             });
         }
     }

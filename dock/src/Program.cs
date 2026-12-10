@@ -826,9 +826,12 @@ namespace Launcher
                 if (choice.Count == 0) { choice.Clear(); _cardCtl[i].SetCount(0); }
                 else { choice.ClearBusy(); _cardCtl[i].SetCount(choice.Count); _cardCtl[i].Select(choice.ActiveRow); }
                 _choiceFresh[i] = true;
+                _choiceUserMoved[i] = false;
                 _choiceSrcs[i].Request();
             }
             StartChoicePoll();
+            if (_choiceRefresh == IntPtr.Zero && HasChoiceCards())
+                _choiceRefresh = Efl.ecore_timer_add(ChoiceRefreshSeconds, ChoiceRefreshCb, IntPtr.Zero);
             ShowCards(true);
             ApplyCards();
             StartAnimator();
@@ -862,6 +865,10 @@ namespace Launcher
         {
             if (_taskRefresh != IntPtr.Zero) { Efl.ecore_timer_del(_taskRefresh); _taskRefresh = IntPtr.Zero; }
             if (_taskPoll != IntPtr.Zero) { Efl.ecore_timer_del(_taskPoll); _taskPoll = IntPtr.Zero; }
+            if (_choiceRefresh != IntPtr.Zero) { Efl.ecore_timer_del(_choiceRefresh); _choiceRefresh = IntPtr.Zero; }
+            if (_choiceKeyRefresh != IntPtr.Zero) { Efl.ecore_timer_del(_choiceKeyRefresh); _choiceKeyRefresh = IntPtr.Zero; }
+            _choiceKeyRefreshAgain = false;
+            foreach (ChoiceSource src in _choiceSrcs) if (src != null) src.CancelPendingRefresh();
         }
 
         private static bool _taskResort, _taskUserMoved;
@@ -956,6 +963,8 @@ namespace Launcher
             {
                 case TaskAction.Moved:
                     if (card == CardKind.Tasks) _taskUserMoved = true;
+                    else if (_cardFocus >= 0 && _cardFocus < _choiceCards.Length && _choiceCards[_cardFocus] != null)
+                        _choiceUserMoved[_cardFocus] = true;
                     StartAnimator();
                     ResetIdle();
                     break;
@@ -991,6 +1000,11 @@ namespace Launcher
                     }
                     if (BackUp.Press(key, Efl.ecore_time_get())) { StartBackWait(); break; }   // Exit: on its release (#284)
                     HideDock();
+                    break;
+                case TaskAction.None:
+                    // A non-navigation remote key (e.g. Picture mode / Sleep shortcut) while Control center is open:
+                    // refresh choice cards shortly after so the change shows up live.
+                    if (ChoiceSelection.IsExternalKey(key)) ScheduleChoiceKeyRefresh();
                     break;
             }
         }
@@ -1721,10 +1735,12 @@ namespace Launcher
         }
 
         /// <summary>A navigation key read straight from the input device, acted on only while the dock is up.</summary>
-        private static void NavFromInput(int code)
+        private static bool NavFromInput(int code)
         {
             string key = Navigation.Press(code, DockActive, Efl.ecore_time_get());
-            if (key != null) HandleKey(key);
+            if (key == null) return false;
+            HandleKey(key);
+            return true;
         }
 
         private static void HandleKey(string key)
@@ -1973,15 +1989,63 @@ namespace Launcher
             return 0;
         }
 
-        // The Picture mode, Sleep timer and Shard cards: read off the main loop when the Control center opens, set the same way. While a read
-        // or a choice is under way a timer looks for the answer.
-        private static readonly bool[] _choiceFresh = new bool[TaskLayout.MaxCards];   // by position: the next answer puts the selection on the ticked row
-        private static IntPtr _choicePoll;
+        // The Picture mode, Sleep timer and Shard cards: read off the main loop when the Control center opens, refreshed periodically
+        // (and shortly after non-navigation remote keys) while open so external/shortcut changes appear live, and set the same way.
+        private static readonly bool[] _choiceFresh = new bool[TaskLayout.MaxCards];     // by position: the next answer puts the selection on the ticked row
+        private static readonly bool[] _choiceUserMoved = new bool[TaskLayout.MaxCards]; // by position: the user moved Up/Down in this card
+        private static IntPtr _choicePoll, _choiceRefresh, _choiceKeyRefresh;
+        private static bool _choiceKeyRefreshAgain;
         private static readonly Efl.TaskCb ChoicePollCb = OnChoicePoll;
+        private static readonly Efl.TaskCb ChoiceRefreshCb = OnChoiceRefresh;
+        private static readonly Efl.TaskCb ChoiceKeyRefreshCb = OnChoiceKeyRefresh;
+        private const double ChoiceRefreshSeconds = 1.0;
+        private const double ChoiceKeyRefreshSeconds = 0.25;
+
+        private static bool HasChoiceCards() { return Array.Exists(_choiceSrcs, src => src != null); }
 
         private static void StartChoicePoll()
         {
-            if (_choicePoll == IntPtr.Zero && Array.Exists(_choiceSrcs, src => src != null)) _choicePoll = Efl.ecore_timer_add(0.1, ChoicePollCb, IntPtr.Zero);
+            if (_choicePoll == IntPtr.Zero && HasChoiceCards()) _choicePoll = Efl.ecore_timer_add(0.05, ChoicePollCb, IntPtr.Zero);
+        }
+
+        private static void RefreshChoices(bool queueIfBusy)
+        {
+            if (!_tasksOn || !CardsActive) return;
+            bool any = false;
+            for (int i = 0; i < _cards.Length; i++)
+                if (_choiceSrcs[i] != null && _choiceSrcs[i].RequestRefresh(queueIfBusy)) any = true;
+            if (any) StartChoicePoll();
+        }
+
+        private static byte OnChoiceRefresh(IntPtr data)
+        {
+            try { RefreshChoices(false); }
+            catch (Exception ex) { Log("choice refresh: " + ex); }
+            return 1;
+        }
+
+        private static void ScheduleChoiceKeyRefresh()
+        {
+            if (!_tasksOn || !CardsActive || !HasChoiceCards()) return;
+            if (_choiceKeyRefresh != IntPtr.Zero) { _choiceKeyRefreshAgain = true; return; }
+            _choiceKeyRefresh = Efl.ecore_timer_add(ChoiceKeyRefreshSeconds, ChoiceKeyRefreshCb, IntPtr.Zero);
+        }
+
+        private static byte OnChoiceKeyRefresh(IntPtr data)
+        {
+            _choiceKeyRefresh = IntPtr.Zero;
+            try
+            {
+                RefreshChoices(true);
+                if (_choiceKeyRefreshAgain && _tasksOn && CardsActive && HasChoiceCards())
+                {
+                    _choiceKeyRefreshAgain = false;
+                    _choiceKeyRefresh = Efl.ecore_timer_add(ChoiceKeyRefreshSeconds, ChoiceKeyRefreshCb, IntPtr.Zero);
+                }
+                else _choiceKeyRefreshAgain = false;
+            }
+            catch (Exception ex) { _choiceKeyRefreshAgain = false; Log("choice key refresh: " + ex); }
+            return 0;
         }
 
         private static byte OnChoicePoll(IntPtr data)
@@ -1994,16 +2058,24 @@ namespace Launcher
                     ChoiceSource src = _choiceSrcs[i];
                     if (src == null) continue;
                     bool was = src.Busy;               // read before the take: an answer that lands between the two is taken at the next tick, not lost
-                    ChoiceState st = src.TryTake();
-                    if (st != null && _tasksOn)
+                    bool fromRefresh;
+                    ChoiceState st = src.TryTake(out fromRefresh);
+                    if (st != null && _tasksOn && CardsActive)
                     {
                         ChoiceCard card = _choiceCards[i];
                         TaskController ctl = _cardCtl[i];
-                        card.SetState(st);
-                        ctl.SetCount(card.Count);
-                        if (_choiceFresh[i]) { ctl.Select(card.ActiveRow); _choiceFresh[i] = false; }
-                        ApplyCards();
-                        StartAnimator();
+                        bool fresh = _choiceFresh[i];
+                        if (fresh || card.Busy || !card.SameState(st))
+                        {
+                            bool wasChoosable = card.StateChoosable;
+                            card.SetState(st);
+                            ctl.SetCount(card.Count);
+                            int target = ChoiceSelection.TargetRow(fromRefresh, ref _choiceUserMoved[i], wasChoosable, card.StateChoosable, ctl.Selected, card.ActiveRow);
+                            if (target >= 0) ctl.Select(target);
+                            _choiceFresh[i] = false;
+                            ApplyCards();
+                            StartAnimator();
+                        }
                     }
                     busy |= was;
                 }
@@ -2042,15 +2114,8 @@ namespace Launcher
             switch (card.Kind)
             {
                 case CardKind.Picture:
-                    return new ChoiceSource("picture mode", () =>
-                    {
-                        string raw = Shell.Read(PictureModes.GetAndCheckGroupCommand());
-                        int split = raw.IndexOf("__GROUP__", StringComparison.Ordinal);
-                        string get = split >= 0 ? raw.Substring(0, split) : raw;
-                        string groupRaw = split >= 0 ? raw.Substring(split + 9) : "";
-                        string checks = PictureModes.ParseGroupReply(groupRaw) ?? Shell.Read(PictureModes.CheckCommand());
-                        return PictureModes.Build(get, checks);
-                    }, PictureModes.SetCommand, Log);
+                    var pictureReader = new PictureModeReader(Shell.Read);
+                    return new ChoiceSource("picture mode", pictureReader.Read, PictureModes.SetCommand, Log);
                 case CardKind.Sleep:
                     return new ChoiceSource("sleep timer", () => SleepTimer.Build(Shell.Read(SleepTimer.ReadCommand())), SleepTimer.SetCommand, Log);
                 case CardKind.Shard:
@@ -2256,7 +2321,7 @@ namespace Launcher
                                 HideDock();
                                 continue;
                             }
-                            NavFromInput(code);
+                            if (!NavFromInput(code) && _tasksOn && CardsActive) ScheduleChoiceKeyRefresh();
                             continue;
                         }
                         RawHome();
